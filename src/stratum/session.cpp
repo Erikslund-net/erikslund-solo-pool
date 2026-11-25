@@ -13,6 +13,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <utility>
 
 #include "core/logging.hpp"
 #include "util/difficulty.hpp"
@@ -375,6 +376,10 @@ std::optional<std::string> Session::build_notify_line(const Job& job, bool clean
                                         job.nbits_hex(), job.ntime_hex(), clean);
     // The new difficulty (if any) is now in effect from this job on; stop honoring the old one.
     pending_difficulty_change_ = false;
+    if (std::exchange(fixed_raise_pending_, false)) {
+        fixed_shares_in_window_ = 0;
+        fixed_share_window_started_ = stats::steady_seconds();
+    }
     return line;
 }
 
@@ -435,7 +440,7 @@ bool Session::apply_difficulty_limits(const RuntimeConfig& config) {
 }
 
 void Session::maybe_raise_fixed_difficulty(double now) {
-    if (!fixed_difficulty_)
+    if (!fixed_difficulty_ || fixed_raise_pending_)
         return;
     if (fixed_shares_in_window_ < std::numeric_limits<uint64_t>::max())
         ++fixed_shares_in_window_;
@@ -464,9 +469,10 @@ void Session::maybe_raise_fixed_difficulty(double now) {
     const double old_difficulty = difficulty_;
     fixed_difficulty_floor_ = std::max(fixed_difficulty_floor_, new_difficulty);
     begin_difficulty_change(new_difficulty);
-    send_difficulty_then_work();
+    do_send_set_difficulty();
     if (difficulty_ <= old_difficulty)
         return;
+    fixed_raise_pending_ = true;
     log::message_limited(log::Level::Info, difficulty_log_limit,
                          "Raising fixed difficulty {}: {} -> {} ({:.1f} shares/min)",
                          connection_.peer(), util::format_difficulty(old_difficulty),

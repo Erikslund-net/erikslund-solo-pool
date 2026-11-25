@@ -666,14 +666,14 @@ TEST_CASE("fixed share windows allow short bursts and raise only above sixty sha
             CHECK(SessionTestPeek::fixed_difficulty_floor(fixture.session) ==
                   doctest::Approx(window.expected_difficulty));
             CHECK(fixture.conn.by_method("mining.set_difficulty").has_value());
-            CHECK(fixture.conn.by_method("mining.notify").has_value());
+            CHECK_FALSE(fixture.conn.by_method("mining.notify").has_value());
         } else {
             CHECK(fixture.conn.sent.empty());
         }
     }
 }
 
-TEST_CASE("fixed share rate increases follow block handoff and acknowledgement before new work") {
+TEST_CASE("fixed share rate increases follow block handoff and acknowledgement without resending work") {
     constexpr double kInitialDifficulty = 3e-10;
     for (const bool vardiff : {false, true}) {
         CAPTURE(vardiff);
@@ -701,15 +701,135 @@ TEST_CASE("fixed share rate increases follow block handoff and acknowledgement b
         CHECK(fixture.pool.last_share_difficulty == kInitialDifficulty);
         CHECK(fixture.session.difficulty() > kInitialDifficulty);
         CHECK(fixture.session.difficulty() == fixture.pool.job->maximum_share_difficulty());
-        REQUIRE(fixture.conn.sent.size() == 3);
+        REQUIRE(fixture.conn.sent.size() == 2);
         CHECK(fixture.conn.sent[0]["id"].get<double>() == 9.0);
         CHECK(fixture.conn.sent[0]["result"].get<bool>());
         CHECK(fixture.conn.sent[1]["method"].get<std::string>() == "mining.set_difficulty");
         CHECK(fixture.conn.sent[1]["params"][0].get<double>() == fixture.session.difficulty());
-        CHECK(fixture.conn.sent[2]["method"].get<std::string>() == "mining.notify");
-        CHECK(fixture.conn.sent[2]["params"][8].get<bool>());
         CHECK(SessionTestPeek::fixed_share_window(fixture.session).second == 0);
     }
+}
+
+TEST_CASE("a fixed rate raise keeps the miner's search and takes effect with the next job") {
+    Fixture fixture;
+    fixture.pool.job->set_publication_sequence(1);
+    fixture.subscribe();
+    fixture.authorize("validaddr.worker", "d=64");
+    REQUIRE(fixture.conn.by_method("mining.notify").has_value());
+    fixture.conn.sent.clear();
+
+    const double raised_at = SessionTestPeek::set_fixed_share_window(fixture.session, 60.0, 60);
+    SessionTestPeek::evaluate_fixed_share_window(fixture.session, raised_at);
+    const double raised = 64.0 * 61.0 / 30.0;
+    REQUIRE(fixture.session.difficulty() == doctest::Approx(raised));
+    // Only the difficulty is announced: the current job is not resent, so the miner keeps its
+    // extranonce, version, and ntime search position.
+    REQUIRE(fixture.conn.sent.size() == 1);
+    CHECK(fixture.conn.sent[0]["method"].get<std::string>() == "mining.set_difficulty");
+    CHECK(fixture.conn.sent[0]["params"][0].get<double>() == doctest::Approx(raised));
+
+    // Miners that wait for the next job keep submitting at the old rate until it arrives.
+    SessionTestPeek::set_fixed_share_window(fixture.session, 20.0, 200);
+    const auto next_job = make_fake_job(fixture.curtime + 1);
+    next_job->set_publication_sequence(2);
+    fixture.pool.job = next_job;
+    fixture.conn.sent.clear();
+    const double notified_at = stats::steady_seconds();
+    fixture.session.send_notify(*next_job, /*clean=*/false);
+
+    REQUIRE(fixture.conn.sent.size() == 1);
+    CHECK(fixture.conn.sent[0]["method"].get<std::string>() == "mining.notify");
+    CHECK_FALSE(fixture.conn.sent[0]["params"][8].get<bool>());
+    CHECK(fixture.session.difficulty() == doctest::Approx(raised));
+    // The safeguard measures the rate only from the job that put the raise into effect.
+    const auto restarted = SessionTestPeek::fixed_share_window(fixture.session);
+    CHECK(restarted.first >= notified_at);
+    CHECK(restarted.second == 0);
+    const double settled_at = SessionTestPeek::set_fixed_share_window(fixture.session, 60.0, 30);
+    SessionTestPeek::evaluate_fixed_share_window(fixture.session, settled_at);
+    CHECK(fixture.session.difficulty() == doctest::Approx(raised));
+
+    // Later jobs leave the measurement alone.
+    SessionTestPeek::set_fixed_share_window(fixture.session, 30.0, 17);
+    const auto window = SessionTestPeek::fixed_share_window(fixture.session);
+    const auto later_job = make_fake_job(fixture.curtime + 2);
+    later_job->set_publication_sequence(3);
+    fixture.pool.job = later_job;
+    fixture.session.send_notify(*later_job, /*clean=*/false);
+    CHECK(SessionTestPeek::fixed_share_window(fixture.session) == window);
+}
+
+TEST_CASE("a pending fixed rate raise is not raised again before a job puts it into effect") {
+    Fixture fixture;
+    fixture.pool.job->set_publication_sequence(1);
+    fixture.subscribe();
+    fixture.authorize("validaddr.worker", "d=64");
+    const double raised_at = SessionTestPeek::set_fixed_share_window(fixture.session, 60.0, 60);
+    SessionTestPeek::evaluate_fixed_share_window(fixture.session, raised_at);
+    const double raised = 64.0 * 61.0 / 30.0;
+    REQUIRE(fixture.session.difficulty() == doctest::Approx(raised));
+
+    // No new job for minutes, while a miner that waits for one keeps its old share rate.
+    fixture.conn.sent.clear();
+    for (int minute = 0; minute < 3; ++minute) {
+        const double now = SessionTestPeek::set_fixed_share_window(fixture.session, 60.0, 200);
+        SessionTestPeek::evaluate_fixed_share_window(fixture.session, now);
+    }
+    CHECK(fixture.session.difficulty() == doctest::Approx(raised));
+    CHECK(SessionTestPeek::fixed_difficulty_floor(fixture.session) == doctest::Approx(raised));
+    CHECK(fixture.conn.sent.empty());
+
+    // Once a job puts the raise into effect, the safeguard measures again.
+    fixture.pool.job->set_publication_sequence(2);
+    fixture.session.send_notify(*fixture.pool.job, /*clean=*/false);
+    const double measured_at = SessionTestPeek::set_fixed_share_window(fixture.session, 60.0, 200);
+    SessionTestPeek::evaluate_fixed_share_window(fixture.session, measured_at);
+    CHECK(fixture.session.difficulty() > raised);
+}
+
+TEST_CASE("shares at the old difficulty count until the job that puts a fixed raise into effect") {
+    constexpr double kPinned = 4e-10;
+    Fixture fixture;
+    fixture.pool.job->set_publication_sequence(1);
+    fixture.subscribe();
+    fixture.authorize("validaddr.worker", std::format("d={}", kPinned));
+    REQUIRE(fixture.session.difficulty() == doctest::Approx(kPinned));
+    const double raised_at = SessionTestPeek::set_fixed_share_window(fixture.session, 60.0, 60);
+    SessionTestPeek::evaluate_fixed_share_window(fixture.session, raised_at);
+    const double raised = fixture.session.difficulty();
+    REQUIRE(raised == doctest::Approx(kPinned * 61.0 / 30.0));
+
+    // Nonces whose hashes meet the pinned difficulty but not the raised one.
+    const Bytes coinbase2 = fixture.pool.job->build_coinbase2(kPayoutScript);
+    const Bytes extranonce1 = util::from_hex(fixture.session.extranonce1_hex());
+    const auto meets = [&](const std::string& nonce_hex, double difficulty) {
+        return fixture.pool.job
+            ->validate_share({coinbase2, extranonce1, "01020304", fixture.pool.job->ntime_hex(),
+                              nonce_hex, util::target_from_difficulty(difficulty), std::nullopt, 0,
+                              static_cast<int64_t>(std::time(nullptr))})
+            .has_value();
+    };
+    std::vector<std::string> between;
+    for (uint32_t nonce = 0; nonce < 512 && between.size() < 2; ++nonce) {
+        const std::string nonce_hex = std::format("{:08x}", nonce);
+        if (meets(nonce_hex, kPinned) && !meets(nonce_hex, raised))
+            between.push_back(nonce_hex);
+    }
+    REQUIRE(between.size() == 2);
+
+    fixture.submit(9, between[0]);
+    CHECK(fixture.pool.accepted == 1);
+    CHECK(fixture.pool.last_share_difficulty == doctest::Approx(kPinned));
+    CHECK(SessionTestPeek::fixed_share_window(fixture.session).second == 0);
+
+    fixture.pool.job->set_publication_sequence(2);
+    fixture.session.send_notify(*fixture.pool.job, /*clean=*/false);
+    fixture.submit(10, between[1]);
+    CHECK(fixture.pool.accepted == 1);
+    CHECK(fixture.pool.rejected == 1);
+    const auto reply = fixture.conn.by_id(10);
+    REQUIRE(reply.has_value());
+    CHECK((*reply)["error"][0].get<double>() == 23); // low difficulty
 }
 
 TEST_CASE("rejected submissions do not count toward the fixed share rate") {
@@ -764,6 +884,8 @@ TEST_CASE("reauthorization preserves the fixed rate window and its raised floor"
     const double now = SessionTestPeek::set_fixed_share_window(fixture.session, 60.0, 89);
     SessionTestPeek::evaluate_fixed_share_window(fixture.session, now);
     REQUIRE(fixture.session.difficulty() == doctest::Approx(192.0));
+    // Put the raise into effect first; the job that does so restarts the window once.
+    fixture.session.send_notify(*fixture.pool.job, /*clean=*/false);
     SessionTestPeek::set_fixed_share_window(fixture.session, 30.0, 17);
     const auto window = SessionTestPeek::fixed_share_window(fixture.session);
 

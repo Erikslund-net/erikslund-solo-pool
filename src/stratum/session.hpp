@@ -184,6 +184,7 @@ private:
     double network_difficulty_limit_ = 0.0;
     double fixed_share_window_started_ = 0.0;
     uint64_t fixed_shares_in_window_ = 0;
+    bool fixed_raise_pending_ = false;
     double previous_difficulty_ = 0.0;
     bool pending_difficulty_change_ = false;
     int64_t connected_at_ = 0;          // wall epoch: DISPLAYED
