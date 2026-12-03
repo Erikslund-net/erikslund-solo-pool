@@ -38,7 +38,7 @@ RUN git clone --depth 1 --branch "${GLAZE_VERSION}" https://github.com/stephenbe
 # erikslund-http-embedded: the event-driven HTTP server behind the pool's status and metrics API.
 # Installed from a pinned release like the other native dependencies; TLS, compression, and
 # reflection are disabled because this build does not use them.
-ARG ERIKSLUND_HTTP_VERSION=0.1.2
+ARG ERIKSLUND_HTTP_VERSION=0.1.4
 RUN git clone --depth 1 --branch "${ERIKSLUND_HTTP_VERSION}" \
         https://github.com/eandersson/erikslund-http-embedded.git /tmp/erikslund-http-embedded \
     && cmake -S /tmp/erikslund-http-embedded -B /tmp/erikslund-http-embedded/build \
@@ -60,7 +60,7 @@ RUN git clone --depth 1 --branch "${ERIKSLUND_HTTP_VERSION}" \
 
 # mimalloc (Microsoft): the interposed allocator. Built from a pinned release (like Glaze) instead
 # of the distro package -- installs libmimalloc.so + mimalloc.h to /usr/local (MI_INSTALL_TOPLEVEL).
-ARG MIMALLOC_VERSION=v3.7.1
+ARG MIMALLOC_VERSION=v3.7.2
 RUN git clone --depth 1 --branch "${MIMALLOC_VERSION}" https://github.com/microsoft/mimalloc.git /tmp/mimalloc \
     && cmake -S /tmp/mimalloc -B /tmp/mimalloc/build -DCMAKE_BUILD_TYPE=Release \
         -DMI_INSTALL_TOPLEVEL=ON -DMI_BUILD_TESTS=OFF \

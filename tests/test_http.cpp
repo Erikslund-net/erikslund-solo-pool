@@ -5,13 +5,12 @@
 #include <sys/socket.h>
 
 #include <array>
+#include <cerrno>
 #include <charconv>
-#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -239,35 +238,24 @@ TEST_CASE("HTTP request bodies are rejected before routing") {
     CHECK(response->status == 413);
 }
 
-TEST_CASE("HTTP connections are capped and service recovers when slots are released") {
+TEST_CASE("HTTP connections are capped by displacing the oldest waiting connection") {
     PoolFixture fixture;
     std::vector<util::UniqueFd> held;
-    const auto hold_connection = [&] {
+    for (unsigned connection = 0; connection < api::kMaxConnections; ++connection) {
         auto socket = connect_to(fixture.server.port());
         REQUIRE(socket);
         REQUIRE(send_all(socket.get(), "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n"));
         held.push_back(std::move(socket));
-    };
-    for (unsigned connection = 0; connection < api::kMaxConnections - 1; ++connection)
-        hold_connection();
+    }
 
-    const auto last_slot = request(fixture, "GET", "/health");
-    REQUIRE(last_slot.has_value());
-    CHECK(last_slot->status == 503);
-    hold_connection();
-    CHECK_FALSE(request(fixture, "GET", "/health").has_value());
+    const auto newcomer = request(fixture, "GET", "/health");
+    REQUIRE(newcomer.has_value());
+    CHECK(newcomer->status == 503);
 
-    held.clear();
-    constexpr auto kRecoveryWait = std::chrono::seconds(2);
-    constexpr auto kRetryInterval = std::chrono::milliseconds(10);
-    const auto deadline = std::chrono::steady_clock::now() + kRecoveryWait;
-    std::optional<WireResponse> recovered;
-    do {
-        recovered = request(fixture, "GET", "/health");
-        if (recovered)
-            break;
-        std::this_thread::sleep_for(kRetryInterval);
-    } while (std::chrono::steady_clock::now() < deadline);
-    REQUIRE(recovered.has_value());
-    CHECK(recovered->status == 503);
+    std::array<char, 1> byte{};
+    errno = 0;
+    const ssize_t received = ::recv(held.front().get(), byte.data(), byte.size(), 0);
+    CHECK(received <= 0);
+    CHECK(errno != EAGAIN);
+    CHECK(errno != EWOULDBLOCK);
 }
