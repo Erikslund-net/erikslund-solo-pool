@@ -9,7 +9,7 @@
 #
 # Source is mounted read-only at /src; the instrumented build lives in /build.
 # Invoke via the toolchain image:
-#   docker run --rm -v "$PWD:/src:ro" \
+#   docker run --rm --security-opt seccomp=unconfined -v "$PWD:/src:ro" \
 #       -v erikslund-tsan-build:/build \
 #       --entrypoint /usr/local/bin/tsan.sh erikslund-pool-build
 #

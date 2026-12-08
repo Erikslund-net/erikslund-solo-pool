@@ -121,6 +121,6 @@ jobs:
       - name: Thread sanitizer
         run: |
           docker build -t erikslund-pool-build docker
-          docker run --rm -v "$PWD:/src:ro" \
+          docker run --rm --security-opt seccomp=unconfined -v "$PWD:/src:ro" \
             -v erikslund-tsan-build:/build \
             --entrypoint /usr/local/bin/tsan.sh erikslund-pool-build
