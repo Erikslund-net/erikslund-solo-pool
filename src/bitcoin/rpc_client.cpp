@@ -260,10 +260,13 @@ std::string RpcClient::post_one(const Resolved& endpoint, const std::string& pay
 
     if (curl_result != CURLE_OK) {
         const std::string error = std::string("transport error: ") + curl_easy_strerror(curl_result);
+        long request_bytes = 0;
+        curl_easy_getinfo(curl, CURLINFO_REQUEST_SIZE, &request_bytes);
         if (curl_result == CURLE_COULDNT_CONNECT || curl_result == CURLE_COULDNT_RESOLVE_HOST ||
-            curl_result == CURLE_COULDNT_RESOLVE_PROXY)
+            curl_result == CURLE_COULDNT_RESOLVE_PROXY ||
+            (curl_result == CURLE_OPERATION_TIMEDOUT && request_bytes == 0))
             throw RpcConnectError(error);
-        // A timeout may occur while reading a busy node's reply, so it must not trip cooldown.
+        // A timeout after the request went out may be a busy node, so it must not trip cooldown.
         throw RpcConnectionError(error);
     }
     return response;
