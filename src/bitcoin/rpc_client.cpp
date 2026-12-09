@@ -429,12 +429,14 @@ std::string RpcClient::getbestblockhash() {
     return call("getbestblockhash", glz::generic{}, poll_timeout_).get<std::string>();
 }
 
-std::optional<int64_t> RpcClient::active_node_version() {
+std::expected<int64_t, std::string> RpcClient::node_version(size_t index) {
     try {
-        return node_version_from_network_info(
-            call_endpoint(current_.load(), make_payload("getnetworkinfo"), poll_timeout_));
-    } catch (const std::exception&) {
-        return std::nullopt;
+        if (const auto version = node_version_from_network_info(
+                call_endpoint(index, make_payload("getnetworkinfo"), poll_timeout_)))
+            return *version;
+        return std::unexpected<std::string>("getnetworkinfo reply has no valid version");
+    } catch (const std::exception& error) {
+        return std::unexpected<std::string>(error.what());
     }
 }
 

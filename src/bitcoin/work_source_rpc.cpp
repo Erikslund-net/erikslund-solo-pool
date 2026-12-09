@@ -41,12 +41,21 @@ std::string require_str(glz::generic& obj, const char* key) {
 
 ChainInfo RpcWorkSource::detect_chain() {
     auto info = client_.getblockchaininfo();
-    const auto version = client_.active_node_version();
-    if (version && *version < kMinimumNodeVersion)
-        log::warning("bitcoind {} runs Bitcoin Core {}; {} or newer is required",
-                     util::redact_url(client_.endpoint_urls()[client_.active_index()]),
-                     format_node_version(*version), format_node_version(kMinimumNodeVersion));
     return ChainInfo{.chain = opt_str(info, "chain", "regtest"), .blocks = opt_int(info, "blocks", 0)};
+}
+
+void RpcWorkSource::warn_about_node_versions(const std::stop_token& stop) {
+    const auto urls = client_.endpoint_urls();
+    for (size_t index = 0; index < urls.size() && !stop.stop_requested(); ++index) {
+        const auto version = client_.node_version(index);
+        if (!version)
+            log::warning("Cannot read the Bitcoin Core version of bitcoind {}: {}",
+                         util::redact_url(urls[index]), version.error());
+        else if (*version < kMinimumNodeVersion)
+            log::warning("bitcoind {} runs Bitcoin Core {}; {} or newer is required",
+                         util::redact_url(urls[index]), format_node_version(*version),
+                         format_node_version(kMinimumNodeVersion));
+    }
 }
 
 HeaderFacts RpcWorkSource::fetch_header(const std::string& block_hash) {

@@ -16,6 +16,7 @@
 #include <iterator>
 #include <limits>
 #include <random>
+#include <ranges>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -199,23 +200,17 @@ void Pool::stop_workers() {
 
 void Pool::shutdown() {
     stop_workers();
-    // Workers have joined, so these queues are finite and final attempts cannot requeue.
-    const auto final_attempt = [this](const PendingBlock& block) {
-        if (submit_block(block))
+    {
+        const std::scoped_lock lock(submit_mutex_);
+        for (auto& submission : std::views::reverse(recovery_queue_))
+            if (!submission.recovered_spool_path)
+                submit_queue_.push_front(std::move(submission.block));
+    }
+    recovery_queue_.clear();
+    while (const auto block = take_next_submission())
+        if (submit_block(*block))
             log::warning("Block {} remains unconfirmed at shutdown; any spooled copy will be "
-                         "retried on startup", block.hash);
-    };
-    while (!submit_queue_.empty()) {
-        auto block = std::move(submit_queue_.front());
-        submit_queue_.pop_front();
-        final_attempt(*block);
-    }
-    while (!recovery_queue_.empty()) {
-        auto submission = std::move(recovery_queue_.front());
-        recovery_queue_.pop_front();
-        if (!submission.recovered_spool_path)
-            final_attempt(*submission.block);
-    }
+                         "retried on startup", block->hash);
     write_stats();
 }
 
@@ -1130,6 +1125,7 @@ void Pool::resubmit_spooled_blocks() {
             std::move(block_hex),
             "",
             "",
+            "",
         });
         {
             const std::scoped_lock lock(recovery_mutex_);
@@ -1347,7 +1343,8 @@ void Pool::on_block_found(const std::string& address, const std::string& worker,
     // submitblock runs on the submit thread; blocking this reactor thread would stall its clients.
     std::shared_ptr<const PendingBlock> block = std::make_shared<PendingBlock>(PendingBlock{
         job.height(), std::string(result.block_hash_hex()),
-        job.build_block_hex(result.legacy_coinbase, result.header), address, worker});
+        job.build_block_hex(result.legacy_coinbase, result.header), address, worker,
+        job.prevhash_stratum()});
     {
         const std::scoped_lock lock(submit_mutex_);
         submit_queue_.push_back(block);
@@ -1494,19 +1491,33 @@ bool Pool::resolve_recovered_block_from_tip(const PendingBlock& block,
     return false;
 }
 
+std::shared_ptr<const Pool::PendingBlock> Pool::take_next_submission() {
+    const std::scoped_lock lock(submit_mutex_);
+    if (submit_queue_.empty())
+        return nullptr;
+    auto next = submit_queue_.begin();
+    if (const auto job = current_job()) {
+        const auto on_parent = std::ranges::find_if(submit_queue_, [&job](const auto& block) {
+            return block->parent == job->prevhash_stratum();
+        });
+        if (on_parent != submit_queue_.end())
+            next = on_parent;
+    }
+    auto block = std::move(*next);
+    submit_queue_.erase(next);
+    return block;
+}
+
 void Pool::submit_loop(const std::stop_token& stop) {
     while (!stop.stop_requested()) {
-        std::shared_ptr<const PendingBlock> block;
         {
             std::unique_lock lock(submit_mutex_);
             if (!submit_cv_.wait(lock, stop, [this] { return !submit_queue_.empty(); }) ||
                 stop.stop_requested())
                 return;
-            block = std::move(submit_queue_.front());
-            submit_queue_.pop_front();
         }
-        const bool retry = submit_block(*block);
-        if (!retry)
+        auto block = take_next_submission();
+        if (!block || !submit_block(*block))
             continue;
         {
             const std::scoped_lock lock(recovery_mutex_);

@@ -135,7 +135,7 @@ TEST_CASE("node versions format and parse at the 32.1.0 boundary") {
     CHECK_FALSE(parse(R"([320100])").has_value());
 }
 
-TEST_CASE("startup only warns about a node older than 32.1 and never blocks on the check") {
+TEST_CASE("the node version check only warns and stays out of chain detection") {
     CannedRpc rpc;
     rpc.chaininfo = json::object_t{};
     rpc.chaininfo["chain"] = std::string("main");
@@ -151,6 +151,8 @@ TEST_CASE("startup only warns about a node older than 32.1 and never blocks on t
     const auto info = source.detect_chain();
     CHECK(info.chain == "main");
     CHECK(info.blocks == 850000);
+    CHECK(rpc.network_info_calls == 0);
+    CHECK_NOTHROW(source.warn_about_node_versions({}));
     CHECK(rpc.network_info_calls == 1);
     CHECK(source.get_tip() == "0000tip");
     CHECK(rpc.network_info_calls == 1);

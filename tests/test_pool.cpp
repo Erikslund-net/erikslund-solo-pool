@@ -550,7 +550,11 @@ public:
     bitcoin::BlockTemplate fetch_template() override { return refresh_template(); }
     bitcoin::HeaderFacts fetch_header(const std::string&) override { return {}; }
 
-    std::optional<std::string> submit_block_hex(const std::string&) override {
+    std::optional<std::string> submit_block_hex(const std::string& hex) override {
+        {
+            const std::scoped_lock lock(submitted_mutex_);
+            submitted_.push_back(hex.substr(0, 2));
+        }
         const size_t attempt = submissions.fetch_add(1, std::memory_order_relaxed);
         if (attempt == 0) {
             submission_started.release();
@@ -563,12 +567,22 @@ public:
         return response;
     }
 
+    // The first header byte of each submitted block, in submission order.
+    std::vector<std::string> submitted_header_tags() const {
+        const std::scoped_lock lock(submitted_mutex_);
+        return submitted_;
+    }
+
     std::atomic<size_t> submissions{0};
     std::binary_semaphore submission_started{0};
     std::binary_semaphore continue_submission{0};
     std::optional<std::string> response = "inconclusive";
     bool first_attempt_inconclusive = false;
     bool fail_submission = false;
+
+private:
+    mutable std::mutex submitted_mutex_;
+    std::vector<std::string> submitted_;
 };
 
 class BlockingRetryWorkSource final : public bitcoin::WorkSource {
@@ -1052,7 +1066,7 @@ struct PoolTestPeek {
     }
     static void prune(Pool& pool, int64_t now) { pool.prune_user_stats(now); }
     static bool submit(Pool& pool, const std::string& hash, const std::string& address) {
-        const Pool::PendingBlock block{1, hash, "00", address, "w"};
+        const Pool::PendingBlock block{1, hash, "00", address, "w", ""};
         return pool.submit_block(block);
     }
     static void add_client(Pool& pool,
@@ -1121,7 +1135,7 @@ struct PoolTestPeek {
             submission.retry_after = std::chrono::steady_clock::now() + std::chrono::hours(1);
     }
     static bool submit_recovered(Pool& pool, const std::filesystem::path& path) {
-        const Pool::PendingBlock block{0, path.filename().string(), "00112233", "", ""};
+        const Pool::PendingBlock block{0, path.filename().string(), "00112233", "", "", ""};
         return pool.submit_recovered_block(block, path);
     }
 };
@@ -1135,13 +1149,21 @@ bool wait_for_first_recovered_submission(Pool& pool, RecoveredBlockWorkSource& s
            wait_until([&] { return PoolTestPeek::pending_recovered_submissions(pool) == 1; });
 }
 
-void enqueue_live_block(Pool& pool, char hash_digit) {
+bitcoin::BlockTemplate stale_parent_template() {
+    auto block_template = refresh_template();
+    block_template.previousblockhash = std::string(64, 'b');
+    return block_template;
+}
+
+void enqueue_live_block(Pool& pool, char hash_digit, uint8_t header_tag = 0,
+                        const bitcoin::BlockTemplate& block_template = refresh_template()) {
     const Bytes tag{'/', 't', '/'};
-    stratum::Job job("live", refresh_template(), tag, 4, 4, 1);
+    stratum::Job job("live", block_template, tag, 4, 4, 1);
     stratum::ShareResult result;
     result.difficulty = 1.0;
     result.is_block = true;
     result.legacy_coinbase = {0};
+    result.header[0] = header_tag;
     result.block_hash_chars.fill(hash_digit);
     pool.on_block_found(kAddr, "worker", job, result);
 }
@@ -1275,6 +1297,107 @@ TEST_CASE("a blocked live retry does not delay a new candidate or lose block cre
         CHECK(pool.snapshot().blocks_by_address.at(kAddr) == 2);
         CHECK(fs::exists(live_spool_path(stats, 'a')));
         CHECK(fs::exists(live_spool_path(stats, 'b')));
+    }
+    fs::remove_all(stats);
+}
+
+namespace {
+// Blocks the submit worker on a first candidate, then queues stale-parent candidates (02, 04)
+// interleaved with candidates on the current job's parent (03, 05).
+void queue_mixed_parent_candidates(Pool& pool, BlockingLiveWorkSource& source) {
+    PoolTestPeek::publish(pool, PoolTestPeek::make_job(pool, refresh_template()));
+    enqueue_live_block(pool, 'a', 0x01);
+    const bool submission_started =
+        source.submission_started.try_acquire_for(kSynchronizationTimeout);
+    if (!submission_started)
+        source.continue_submission.release();
+    REQUIRE(submission_started);
+    enqueue_live_block(pool, 'b', 0x02, stale_parent_template());
+    enqueue_live_block(pool, 'c', 0x03);
+    enqueue_live_block(pool, 'd', 0x04, stale_parent_template());
+    enqueue_live_block(pool, 'e', 0x05);
+}
+
+const std::vector<std::string> kCurrentParentFirst{"01", "03", "05", "02", "04"};
+} // namespace
+
+TEST_CASE("the live worker submits candidates on the current parent first, in arrival order") {
+    namespace fs = std::filesystem;
+    const fs::path stats = fs::temp_directory_path() / "ep_live_parent_order_test";
+    fs::remove_all(stats);
+    Config config;
+    config.stats_directory = stats.string();
+    BlockingLiveWorkSource source;
+    source.response = std::nullopt;
+    {
+        Pool pool(config, source, test::kWorkGeneration);
+        queue_mixed_parent_candidates(pool, source);
+        source.continue_submission.release();
+
+        const auto deadline = std::chrono::steady_clock::now() + kSynchronizationTimeout;
+        while (source.submissions.load() < kCurrentParentFirst.size() &&
+               std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        REQUIRE(source.submissions.load() == kCurrentParentFirst.size());
+        CHECK(source.submitted_header_tags() == kCurrentParentFirst);
+        pool.shutdown();
+    }
+    fs::remove_all(stats);
+}
+
+TEST_CASE("shutdown submits candidates on the current parent first, in arrival order") {
+    namespace fs = std::filesystem;
+    const fs::path stats = fs::temp_directory_path() / "ep_shutdown_parent_order_test";
+    fs::remove_all(stats);
+    Config config;
+    config.stats_directory = stats.string();
+    BlockingLiveWorkSource source;
+    source.response = std::nullopt;
+    {
+        Pool pool(config, source, test::kWorkGeneration);
+        queue_mixed_parent_candidates(pool, source);
+
+        // The worker sees the stop before finishing its blocked candidate, so shutdown drains
+        // every queued one.
+        std::binary_semaphore stop_requested{0};
+        std::stop_callback stop_callback(PoolTestPeek::live_submission_stop_token(pool),
+                                        [&stop_requested] { stop_requested.release(); });
+        auto shutdown = std::async(std::launch::async, [&pool] { pool.shutdown(); });
+        const bool stop_observed = stop_requested.try_acquire_for(kSynchronizationTimeout);
+        source.continue_submission.release();
+
+        REQUIRE(stop_observed);
+        REQUIRE(shutdown.wait_for(kSynchronizationTimeout) == std::future_status::ready);
+        CHECK_NOTHROW(shutdown.get());
+        CHECK(source.submitted_header_tags() == kCurrentParentFirst);
+    }
+    fs::remove_all(stats);
+}
+
+TEST_CASE("shutdown gives live retries on the current parent the same priority") {
+    namespace fs = std::filesystem;
+    const fs::path stats = fs::temp_directory_path() / "ep_shutdown_retry_parent_order_test";
+    fs::remove_all(stats);
+    Config config;
+    config.stats_directory = stats.string();
+    BlockingLiveWorkSource source;
+    source.continue_submission.release();
+    {
+        Pool pool(config, source, test::kWorkGeneration);
+        PoolTestPeek::publish(pool, PoolTestPeek::make_job(pool, refresh_template()));
+        // Every attempt is inconclusive, so each first attempt leaves a retry behind.
+        enqueue_live_block(pool, 'b', 0x02, stale_parent_template());
+        REQUIRE(wait_until([&] { return PoolTestPeek::pending_recovered_submissions(pool) == 1; }));
+        PoolTestPeek::delay_recovered_submissions(pool);
+        enqueue_live_block(pool, 'c', 0x03);
+        REQUIRE(wait_until([&] { return PoolTestPeek::pending_recovered_submissions(pool) == 2; }));
+        PoolTestPeek::delay_recovered_submissions(pool);
+        PoolTestPeek::stop_workers(pool);
+        enqueue_live_block(pool, 'd', 0x04, stale_parent_template());
+
+        pool.shutdown();
+        CHECK(source.submitted_header_tags() ==
+              std::vector<std::string>{"02", "03", "03", "02", "04"});
     }
     fs::remove_all(stats);
 }

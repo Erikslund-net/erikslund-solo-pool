@@ -146,6 +146,7 @@ private:
         std::string hex;
         std::string address;
         std::string worker;
+        std::string parent; // stratum prevhash of the solved job; empty when unknown
     };
 
     struct DeferredSubmission {
@@ -266,6 +267,7 @@ private:
     [[nodiscard]] bool resolve_recovered_block_from_tip(
         const PendingBlock& block, const std::filesystem::path& spool_path);
     void submit_loop(const std::stop_token& stop);
+    std::shared_ptr<const PendingBlock> take_next_submission();
     std::mutex submit_mutex_;
     std::condition_variable_any submit_cv_;
     std::deque<std::shared_ptr<const PendingBlock>> submit_queue_;

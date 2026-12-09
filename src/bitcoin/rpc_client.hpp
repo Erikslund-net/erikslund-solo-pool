@@ -4,6 +4,7 @@
 // Failover skips unreachable or temporarily unavailable nodes and sticks after a valid response.
 #include <atomic>
 #include <cstdint>
+#include <expected>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -44,8 +45,8 @@ public:
     glz::generic getchaintips();
     // Check readiness and read the tip from one endpoint; the caller handles fallback.
     MiningTip get_mining_tip();
-    // The active node's getnetworkinfo version, or nullopt if it cannot say. Never fails over.
-    std::optional<int64_t> active_node_version();
+    // One node's getnetworkinfo version, or why it cannot say. Never fails over.
+    std::expected<int64_t, std::string> node_version(size_t index);
 
     size_t endpoint_count() const { return endpoints_.size(); }
 

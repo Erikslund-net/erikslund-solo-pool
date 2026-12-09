@@ -12,6 +12,7 @@
 #include <future>
 #include <map>
 #include <mutex>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -20,6 +21,7 @@
 
 #include "bitcoin/rpc_client.hpp"
 #include "bitcoin/rpc_endpoint.hpp"
+#include "bitcoin/work_source_rpc.hpp"
 #include "core/errors.hpp"
 
 using namespace erikslund;
@@ -140,6 +142,20 @@ protected:
 
 private:
     std::shared_future<void> release_signal_;
+};
+
+// Shutdown begins while the first probe is in flight.
+class StopOnCallRpc final : public ScriptedRpc {
+public:
+    using ScriptedRpc::ScriptedRpc;
+    std::stop_source stop;
+
+protected:
+    glz::generic call_one(const Resolved& endpoint, const std::string& payload,
+                          long timeout) override {
+        stop.request_stop();
+        return ScriptedRpc::call_one(endpoint, payload, timeout);
+    }
 };
 
 const std::vector<RpcEndpoint> kEndpoints = {
@@ -1108,7 +1124,7 @@ TEST_CASE("getblocktemplate_parsed reports all unavailable endpoints as a connec
     CHECK(rpc.hits["http://backup2"] == 1);
 }
 
-TEST_CASE("the startup version check asks only the active node and never fails over") {
+TEST_CASE("a node version check asks only that node, says why it failed and never fails over") {
     ScriptedRpc rpc(kEndpoints);
     rpc.mode = {{"http://primary", ScriptedRpc::Mode::RpcErr},
                 {"http://backup1", ScriptedRpc::Mode::Ok},
@@ -1116,13 +1132,15 @@ TEST_CASE("the startup version check asks only the active node and never fails o
     SUBCASE("a refused call") {}
     SUBCASE("an unreachable node") { rpc.mode["http://primary"] = ScriptedRpc::Mode::Down; }
     SUBCASE("a reply without a version") { rpc.mode["http://primary"] = ScriptedRpc::Mode::Ok; }
-    CHECK_FALSE(rpc.active_node_version().has_value());
+    const auto version = rpc.node_version(0);
+    REQUIRE_FALSE(version.has_value());
+    CHECK_FALSE(version.error().empty());
     CHECK(rpc.active_index() == 0);
     CHECK(rpc.hits["http://primary"] == 1);
     CHECK(rpc.hits.count("http://backup1") == 0);
 }
 
-TEST_CASE("the startup version check reads the active node's getnetworkinfo version") {
+TEST_CASE("a node version check reads a backup's getnetworkinfo version") {
     ScriptedRpc rpc(kEndpoints);
     rpc.mode = {{"http://primary", ScriptedRpc::Mode::Down},
                 {"http://backup1", ScriptedRpc::Mode::Ok},
@@ -1131,6 +1149,43 @@ TEST_CASE("the startup version check reads the active node's getnetworkinfo vers
     REQUIRE(rpc.active_index() == 1);
     rpc.ok_result = glz::generic::object_t{};
     rpc.ok_result["version"] = 310100.0;
-    CHECK(rpc.active_node_version() == 310100);
+    const auto version = rpc.node_version(2);
+    REQUIRE(version.has_value());
+    CHECK(*version == 310100);
+    CHECK(rpc.active_index() == 1);
     CHECK(rpc.hits["http://primary"] == 1);
+}
+
+TEST_CASE("the version warning asks every configured node once and never fails over") {
+    ScriptedRpc rpc(kEndpoints);
+    rpc.mode = {{"http://primary", ScriptedRpc::Mode::Down},
+                {"http://backup1", ScriptedRpc::Mode::RpcErr},
+                {"http://backup2", ScriptedRpc::Mode::Ok}};
+    rpc.ok_result = glz::generic::object_t{};
+    rpc.ok_result["version"] = 310100.0;
+    RpcWorkSource source(rpc);
+    source.warn_about_node_versions({});
+    CHECK(rpc.hits["http://primary"] == 1);
+    CHECK(rpc.hits["http://backup1"] == 1);
+    CHECK(rpc.hits["http://backup2"] == 1);
+    CHECK(rpc.active_index() == 0);
+}
+
+TEST_CASE("the version warning starts no probe once shutdown begins") {
+    StopOnCallRpc rpc(kEndpoints);
+    rpc.mode = {{"http://primary", ScriptedRpc::Mode::Ok},
+                {"http://backup1", ScriptedRpc::Mode::Ok},
+                {"http://backup2", ScriptedRpc::Mode::Ok}};
+    RpcWorkSource source(rpc);
+    SUBCASE("requested before the scan") {
+        rpc.stop.request_stop();
+        source.warn_about_node_versions(rpc.stop.get_token());
+        CHECK(rpc.hits.count("http://primary") == 0);
+    }
+    SUBCASE("requested during a probe") {
+        source.warn_about_node_versions(rpc.stop.get_token());
+        CHECK(rpc.hits["http://primary"] == 1);
+    }
+    CHECK(rpc.hits.count("http://backup1") == 0);
+    CHECK(rpc.hits.count("http://backup2") == 0);
 }

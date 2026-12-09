@@ -285,6 +285,14 @@ int main(int argc, char** argv) {
                 log::error("api thread crashed: {}", e.what());
             }
         });
+    // Runs once the listeners are up, so a slow or unreachable node cannot delay them.
+    std::jthread version_check([&rpc_source, &stop] {
+        try {
+            rpc_source.warn_about_node_versions(stop.get_token());
+        } catch (const std::exception& e) {
+            log::error("version check crashed: {}", e.what());
+        }
+    });
     std::jthread zmq_thread;
     if (!config.zmq_block_endpoint.empty())
         zmq_thread = std::jthread([&pool, &config, &stop] {
