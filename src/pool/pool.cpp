@@ -893,10 +893,15 @@ void Pool::vardiff_loop(const std::stop_token& stop) {
 }
 
 void Pool::status_loop(const std::stop_token& stop) {
+    std::mutex wait_mutex;
+    std::condition_variable_any wait_cv;
     while (!stop.stop_requested()) {
         const double interval = std::max(1.0, runtime_config_.load()->status_interval_seconds);
-        for (double slept = 0.0; slept < interval && !stop.stop_requested(); slept += 0.5)
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        {
+            std::unique_lock lock(wait_mutex);
+            wait_cv.wait_for(lock, stop, std::chrono::duration<double>(interval),
+                             [] { return false; });
+        }
         if (stop.stop_requested())
             break;
         write_stats();

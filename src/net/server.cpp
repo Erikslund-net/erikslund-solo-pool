@@ -1017,9 +1017,19 @@ void Server::serve(const std::stop_token& stop) {
     }
 
     std::vector<pollfd> poll_fds;
-    poll_fds.reserve(listeners_.size());
+    poll_fds.reserve(listeners_.size() + 1);
     for (const auto& listener : listeners_)
         poll_fds.push_back({listener.socket.get(), POLLIN, 0});
+    const util::UniqueFd stop_fd(::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC));
+    if (stop_fd)
+        poll_fds.push_back({stop_fd.get(), POLLIN, 0});
+    const std::stop_callback wake_on_stop(stop, [&stop_fd] {
+        if (!stop_fd)
+            return;
+        const uint64_t one = 1;
+        ssize_t written = ::write(stop_fd.get(), &one, sizeof(one));
+        (void)written;
+    });
 
     size_t next_worker = 0;
     log::RateLimit accept_error_log;
@@ -1035,7 +1045,7 @@ void Server::serve(const std::stop_token& stop) {
         if (ready <= 0)
             continue;
 
-        for (size_t i = 0; i < poll_fds.size() && !stop.stop_requested(); ++i) {
+        for (size_t i = 0; i < listeners_.size() && !stop.stop_requested(); ++i) {
             if (!(poll_fds[i].revents & POLLIN))
                 continue;
             while (!stop.stop_requested()) {

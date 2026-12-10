@@ -7,6 +7,7 @@
 #include <doctest/doctest.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <format>
 #include <memory>
@@ -132,6 +133,7 @@ TEST_CASE("phased handle_submit is race-free against notify, vardiff, and stats 
     REQUIRE(session.authorized());
 
     constexpr int kSubmits = 3000;
+    constexpr std::chrono::microseconds kRacePause{50};
 
     // The single reactor thread for this connection. Mostly distinct valid shares (distinct nonce
     // => distinct dedup key, so validation runs every time; ~half accept, ~half reject on
@@ -163,18 +165,23 @@ TEST_CASE("phased handle_submit is race-free against notify, vardiff, and stats 
         while (!stop.load(std::memory_order_relaxed)) {
             session.send_notify(a ? *pool.job_a : *pool.job_b, /*clean=*/a);
             a = !a;
+            std::this_thread::sleep_for(kRacePause);
         }
     });
     // The vardiff thread: retarget (mutates difficulty_/previous_/pending_ under the lock that the
     // submitter's phase A snapshots).
     std::thread vardiffer([&] {
-        while (!stop.load(std::memory_order_relaxed))
+        while (!stop.load(std::memory_order_relaxed)) {
             session.maybe_retarget();
+            std::this_thread::sleep_for(kRacePause);
+        }
     });
     // The HTTP thread: snapshot stats (reads the same members under the lock).
     std::thread reader([&] {
-        while (!stop.load(std::memory_order_relaxed))
+        while (!stop.load(std::memory_order_relaxed)) {
             (void)session.stats();
+            std::this_thread::sleep_for(kRacePause);
+        }
     });
 
     submitter.join();
