@@ -69,8 +69,8 @@ struct ClientConnection {
 };
 
 struct ServerWorker {
-    int epoll_fd = -1;
-    int event_fd = -1; // acceptor pokes it to deliver new connections
+    util::UniqueFd epoll_fd;
+    util::UniqueFd event_fd; // acceptor pokes it to deliver new connections
     std::mutex queue_mutex;
     std::vector<IncomingConnection> incoming; // accepted connections awaiting adoption
     std::atomic<size_t> pending{0};            // incoming.size() visible to the accept gate
@@ -531,7 +531,7 @@ void Server::worker_loop(ServerWorker& worker, const std::stop_token& stop) {
         release_noise_handshake_slot(connection);
         finish_noise_transport(connection);
         connection->socket->detach_reactor();
-        ::epoll_ctl(worker.epoll_fd, EPOLL_CTL_DEL, fd, nullptr);
+        ::epoll_ctl(worker.epoll_fd.get(), EPOLL_CTL_DEL, fd, nullptr);
         pool_.remove_client(connection->session);
         if (connection->protocol != WireProtocol::Sv2Noise ||
             connection->noise_connection->handshake_complete()) {
@@ -736,11 +736,11 @@ void Server::worker_loop(ServerWorker& worker, const std::stop_token& stop) {
                 connection->created_at = created;
                 // Set before registering the fd, with the same data ptr epoll uses below, so the
                 // socket can (dis)arm EPOLLOUT as its outbox fills/drains.
-                connection->socket->attach_reactor(worker.epoll_fd, connection.get());
+                connection->socket->attach_reactor(worker.epoll_fd.get(), connection.get());
                 epoll_event event{};
                 event.events = EPOLLIN;
                 event.data.ptr = connection.get();
-                if (::epoll_ctl(worker.epoll_fd, EPOLL_CTL_ADD, fd, &event) < 0) {
+                if (::epoll_ctl(worker.epoll_fd.get(), EPOLL_CTL_ADD, fd, &event) < 0) {
                     release_noise_handshake_slot(connection.get());
                     finish_noise_transport(connection.get());
                     socket->detach_reactor();
@@ -751,7 +751,7 @@ void Server::worker_loop(ServerWorker& worker, const std::stop_token& stop) {
                 worker.connections.emplace(fd, std::move(connection));
             } catch (const std::exception& error) {
                 // One failed adoption must not kill the reactor and strand its other clients.
-                ::epoll_ctl(worker.epoll_fd, EPOLL_CTL_DEL, fd, nullptr);
+                ::epoll_ctl(worker.epoll_fd.get(), EPOLL_CTL_DEL, fd, nullptr);
                 if (socket)
                     socket->detach_reactor();
                 if (registered_session)
@@ -830,7 +830,7 @@ void Server::worker_loop(ServerWorker& worker, const std::stop_token& stop) {
                               .count());
         }
         const int ready =
-            ::epoll_wait(worker.epoll_fd, events, kMaxEventsPerWait, wait_timeout_ms);
+            ::epoll_wait(worker.epoll_fd.get(), events, kMaxEventsPerWait, wait_timeout_ms);
         if (ready < 0) {
             if (errno == EINTR)
                 continue;
@@ -839,7 +839,7 @@ void Server::worker_loop(ServerWorker& worker, const std::stop_token& stop) {
         for (int i = 0; i < ready; ++i) {
             if (events[i].data.ptr == nullptr) { // eventfd: new connections to adopt
                 uint64_t drained;
-                while (::read(worker.event_fd, &drained, sizeof(drained)) > 0) {
+                while (::read(worker.event_fd.get(), &drained, sizeof(drained)) > 0) {
                 }
                 drain_incoming();
                 continue;
@@ -888,7 +888,7 @@ void Server::worker_loop(ServerWorker& worker, const std::stop_token& stop) {
     }
 
     // Shutdown: detach every connection from epoll first (so still-running work/vardiff threads
-    // can't epoll_ctl against records we free or the epoll fd we close below), then drop them.
+    // can't epoll_ctl against records we free), then drop them. The worker's fds close after join.
     for (auto& [fd, connection] : worker.connections) {
         release_noise_handshake_slot(connection.get());
         finish_noise_transport(connection.get());
@@ -907,10 +907,6 @@ void Server::worker_loop(ServerWorker& worker, const std::stop_token& stop) {
         worker.incoming.clear();
         worker.pending.store(0, std::memory_order_relaxed);
     }
-    if (worker.epoll_fd >= 0)
-        ::close(worker.epoll_fd);
-    if (worker.event_fd >= 0)
-        ::close(worker.event_fd);
 }
 
 void Server::deliver_to_worker(size_t worker_index, int fd, std::string peer,
@@ -922,7 +918,7 @@ void Server::deliver_to_worker(size_t worker_index, int fd, std::string peer,
         worker.pending.fetch_add(1, std::memory_order_relaxed);
     }
     const uint64_t one = 1;
-    const ssize_t written = ::write(worker.event_fd, &one, sizeof(one));
+    const ssize_t written = ::write(worker.event_fd.get(), &one, sizeof(one));
     (void)written;
 }
 
@@ -987,14 +983,14 @@ void Server::proxy_reader_loop(const std::stop_token& stop) {
 void Server::run(const std::stop_token& stop) {
     for (unsigned i = 0; i < worker_count_; ++i) {
         auto worker = std::make_unique<ServerWorker>();
-        worker->epoll_fd = ::epoll_create1(0);
-        worker->event_fd = ::eventfd(0, EFD_NONBLOCK);
-        if (worker->epoll_fd < 0 || worker->event_fd < 0)
+        worker->epoll_fd.reset(::epoll_create1(0));
+        worker->event_fd.reset(::eventfd(0, EFD_NONBLOCK));
+        if (!worker->epoll_fd || !worker->event_fd)
             throw std::runtime_error("epoll/eventfd setup failed");
         epoll_event event{};
         event.events = EPOLLIN;
         event.data.ptr = nullptr;
-        ::epoll_ctl(worker->epoll_fd, EPOLL_CTL_ADD, worker->event_fd, &event);
+        ::epoll_ctl(worker->epoll_fd.get(), EPOLL_CTL_ADD, worker->event_fd.get(), &event);
         ServerWorker* worker_ptr = worker.get();
         worker->thread =
             std::jthread([this, worker_ptr](const std::stop_token& st) { worker_loop(*worker_ptr, st); });
@@ -1129,7 +1125,7 @@ void Server::run(const std::stop_token& stop) {
     for (auto& worker : workers_) {
         worker->thread.request_stop();
         const uint64_t one = 1;
-        ssize_t written = ::write(worker->event_fd, &one, sizeof(one));
+        ssize_t written = ::write(worker->event_fd.get(), &one, sizeof(one));
         (void)written;
     }
     workers_.clear();
