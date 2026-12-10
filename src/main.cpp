@@ -304,7 +304,13 @@ int main(int argc, char** argv) {
             }
         });
 
-    server.run(stop.get_token());
+    bool server_failed = false;
+    try {
+        server.run(stop.get_token());
+    } catch (const std::exception& e) {
+        log::error("Stratum server failed: {}", e.what());
+        server_failed = true;
+    }
     stop.request_stop();
     watcher.join();
     worker.join();
@@ -318,5 +324,5 @@ int main(int argc, char** argv) {
 
     log::info("Shutdown requested -- {} shares accepted, {} blocks found", pool.accepted_shares(),
               pool.blocks_found());
-    return 0;
+    return server_failed ? 1 : 0;
 }

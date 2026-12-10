@@ -106,7 +106,7 @@ struct CapnpMiningClient::Impl {
     mp::Thread::Client server_thread{nullptr};
 
     std::mutex retry_mutex;
-    std::condition_variable retry_cv;
+    std::condition_variable_any retry_cv;
 
     kj::Own<const kj::Executor> executor_snapshot() {
         const std::scoped_lock lock(executor_mutex);
@@ -216,7 +216,7 @@ CapnpMiningClient::CapnpMiningClient(const std::string& socket_path)
             }
 
             std::unique_lock<std::mutex> lock(impl_->retry_mutex);
-            impl_->retry_cv.wait_for(lock, kIpcReconnectDelay,
+            impl_->retry_cv.wait_for(lock, stop, kIpcReconnectDelay,
                                      [&stop] { return stop.stop_requested(); });
         }
         impl_->clear_session();

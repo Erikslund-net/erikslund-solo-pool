@@ -26,7 +26,7 @@ cmake --build "$BUILD_DIR" -j"$(nproc)" --target \
     erikslund_tests sv2_noise_tests sv2_noise_credentials_tests sv2_noise_credentials
 
 echo "==> test (TSan halt-on-error)"
-export TSAN_OPTIONS=halt_on_error=1:abort_on_error=1:second_deadlock_stack=1
+export TSAN_OPTIONS=halt_on_error=1:abort_on_error=0:second_deadlock_stack=1
 # TSan aborts ("incompatible memory layout ... unable to disable ASLR") on hosts whose ASLR
 # entropy exceeds what its shadow mapping tolerates. setarch -R disables ASLR for the process and
 # its children, so wrapping ctest sidesteps it; fall back to a plain run where setarch is missing
