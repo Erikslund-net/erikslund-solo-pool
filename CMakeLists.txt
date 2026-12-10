@@ -110,7 +110,7 @@ set_source_files_properties(${IPC_GENERATED} PROPERTIES COMPILE_OPTIONS "-w")
 find_package(Threads REQUIRED)
 find_package(CURL REQUIRED)
 find_package(OpenSSL 3.0 REQUIRED COMPONENTS Crypto)
-find_package(erikslund-http 0.1.4 CONFIG REQUIRED)
+find_package(erikslund-http 0.2.0 CONFIG REQUIRED)
 find_library(ZMQ_LIBRARY zmq REQUIRED)
 # libsecp256k1 (pinned to a release, installed to /usr/local by the Docker images like Glaze and
 # mimalloc). Found here as well as inside src/sv2_noise/ so the imported target is visible in this

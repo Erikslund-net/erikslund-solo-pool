@@ -57,6 +57,8 @@ private:
     void start_authenticated_sv2();
     void start_plaintext_sv2();
     void worker_loop(ServerWorker& worker, const std::stop_token& stop);
+    void serve(const std::stop_token& stop);
+    void stop_serving();
 
     // A trusted-source connection awaiting its PROXY header, deferred to the reader pool so a
     // slow/stalled header can't block new-connection accepts.

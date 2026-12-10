@@ -981,6 +981,16 @@ void Server::proxy_reader_loop(const std::stop_token& stop) {
 }
 
 void Server::run(const std::stop_token& stop) {
+    try {
+        serve(stop);
+    } catch (...) {
+        stop_serving();
+        throw;
+    }
+    stop_serving();
+}
+
+void Server::serve(const std::stop_token& stop) {
     for (unsigned i = 0; i < worker_count_; ++i) {
         auto worker = std::make_unique<ServerWorker>();
         worker->epoll_fd.reset(::epoll_create1(0));
@@ -1106,7 +1116,9 @@ void Server::run(const std::stop_token& stop) {
             }
         }
     }
+}
 
+void Server::stop_serving() {
     // Stop the reader pool first -- its threads call deliver_to_worker (reference workers_), so
     // they must finish before the reactors are destroyed. A reader stuck in a header read exits
     // within kProxyHeaderTimeoutMs. Then close any still-queued fds.

@@ -38,7 +38,7 @@ RUN git clone --depth 1 --branch "${GLAZE_VERSION}" https://github.com/stephenbe
 # erikslund-http-embedded: the event-driven HTTP server behind the pool's status and metrics API.
 # Installed from a pinned release like the other native dependencies; TLS, compression, and
 # reflection are disabled because this build does not use them.
-ARG ERIKSLUND_HTTP_VERSION=0.1.4
+ARG ERIKSLUND_HTTP_VERSION=0.2.0
 RUN git clone --depth 1 --branch "${ERIKSLUND_HTTP_VERSION}" \
         https://github.com/eandersson/erikslund-http-embedded.git /tmp/erikslund-http-embedded \
     && cmake -S /tmp/erikslund-http-embedded -B /tmp/erikslund-http-embedded/build \

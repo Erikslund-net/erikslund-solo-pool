@@ -58,6 +58,8 @@ struct ServerTestPeek {
     static int drop_idle_seconds(const Server& server) {
         return server.drop_idle_seconds_.load(std::memory_order_relaxed);
     }
+
+    static size_t reactor_count(const Server& server) { return server.workers_.size(); }
 };
 } // namespace erikslund::net
 
@@ -329,7 +331,9 @@ TEST_CASE("SV1 dispatches a limit-sized line before rejecting the next oversized
     server_thread.join();
 }
 
-TEST_CASE("acceptor descriptor exhaustion is isolated from the test runner") {
+namespace {
+void run_isolated_case(const std::string& name) {
+    const std::string filter = "--test-case=" + name;
     int ends[2];
     REQUIRE(::pipe2(ends, O_CLOEXEC | O_NONBLOCK) == 0);
     util::UniqueFd output_reader(ends[0]);
@@ -343,8 +347,7 @@ TEST_CASE("acceptor descriptor exhaustion is isolated from the test runner") {
             ::_exit(127);
         ::close(output_reader.get());
         ::close(output_writer.get());
-        ::execl("/proc/self/exe", "erikslund_tests",
-                "--test-case=acceptor descriptor exhaustion child", "--no-skip",
+        ::execl("/proc/self/exe", "erikslund_tests", filter.c_str(), "--no-skip",
                 "--no-colors", "--no-breaks", static_cast<char*>(nullptr));
         ::_exit(127);
     }
@@ -388,8 +391,55 @@ TEST_CASE("acceptor descriptor exhaustion is isolated from the test runner") {
     REQUIRE(WIFEXITED(status));
     CHECK(WEXITSTATUS(status) == 0);
 }
+} // namespace
 
-// The normal test above execs only this case, keeping RLIMIT changes out of the main suite.
+TEST_CASE("acceptor descriptor exhaustion is isolated from the test runner") {
+    run_isolated_case("acceptor descriptor exhaustion child");
+}
+
+TEST_CASE("a reactor setup failure stops the started reactors and closes the listeners") {
+    run_isolated_case("reactor setup failure child");
+}
+
+TEST_CASE("reactor setup failure child" * doctest::skip()) {
+    Config config;
+    config.bind_host = "127.0.0.1";
+    config.bind_port = 0;
+    config.worker_threads = 2;
+    FinalSubmitWorkSource source;
+    Pool pool(config, source, test::kWorkGeneration);
+    pool.detect_network();
+    Server server(pool, config);
+    server.start();
+    const util::UniqueFd client(::socket(AF_INET, SOCK_STREAM, 0));
+    REQUIRE(client.get() >= 0);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(ServerTestPeek::listener_port(server));
+    REQUIRE(::inet_pton(AF_INET, "127.0.0.1", &address.sin_addr) == 1);
+
+    // Leave room for one reactor's epoll and event descriptors, so the second cannot start.
+    util::UniqueFd first_spare(::dup(STDOUT_FILENO));
+    util::UniqueFd second_spare(::dup(STDOUT_FILENO));
+    REQUIRE(second_spare.get() > first_spare.get());
+    rlimit original_limit{};
+    REQUIRE(::getrlimit(RLIMIT_NOFILE, &original_limit) == 0);
+    const rlimit reduced_limit{static_cast<rlim_t>(second_spare.get()) + 1,
+                               original_limit.rlim_max};
+    first_spare.reset();
+    second_spare.reset();
+    REQUIRE(::setrlimit(RLIMIT_NOFILE, &reduced_limit) == 0);
+
+    CHECK_THROWS_AS(server.run(std::stop_token{}), std::runtime_error);
+    REQUIRE(::setrlimit(RLIMIT_NOFILE, &original_limit) == 0);
+    CHECK(ServerTestPeek::reactor_count(server) == 0);
+    const int connected =
+        ::connect(client.get(), reinterpret_cast<sockaddr*>(&address), sizeof(address));
+    const int connect_error = errno;
+    CHECK(connected != 0);
+    CHECK(connect_error == ECONNREFUSED);
+}
+
 TEST_CASE("acceptor descriptor exhaustion child" * doctest::skip()) {
     const StderrCapture log_capture;
     const auto previous_log_level = log::level();
