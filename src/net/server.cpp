@@ -1000,7 +1000,8 @@ void Server::serve(const std::stop_token& stop) {
         epoll_event event{};
         event.events = EPOLLIN;
         event.data.ptr = nullptr;
-        ::epoll_ctl(worker->epoll_fd.get(), EPOLL_CTL_ADD, worker->event_fd.get(), &event);
+        if (::epoll_ctl(worker->epoll_fd.get(), EPOLL_CTL_ADD, worker->event_fd.get(), &event) < 0)
+            throw std::runtime_error("epoll/eventfd setup failed");
         ServerWorker* worker_ptr = worker.get();
         worker->thread =
             std::jthread([this, worker_ptr](const std::stop_token& st) { worker_loop(*worker_ptr, st); });
