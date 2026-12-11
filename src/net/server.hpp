@@ -76,6 +76,7 @@ private:
     void deliver_to_worker(size_t worker_index, int fd, std::string peer, WireProtocol protocol);
     bool reserve_noise_handshake();
     void release_noise_handshake();
+    size_t count_occupied_slots();
 
     Pool& pool_;
     std::string host_;
@@ -99,6 +100,7 @@ private:
     std::vector<std::string> proxy_protocol_from_; // trusted PROXY-header sources (empty = off)
     unsigned worker_count_;
     std::atomic<size_t> incomplete_noise_handshakes_{0};
+    std::mutex admission_mutex_;
     std::vector<Listener> listeners_;
     std::vector<std::unique_ptr<ServerWorker>> workers_;
 

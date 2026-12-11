@@ -703,6 +703,8 @@ void Server::worker_loop(ServerWorker& worker, const std::stop_token& stop) {
             std::shared_ptr<mining::Client> registered_session;
             std::unique_ptr<ClientConnection> connection;
             try {
+                std::unique_lock admission(admission_mutex_);
+                worker.pending.fetch_sub(1, std::memory_order_relaxed);
                 set_nonblocking(fd);
                 socket = std::make_shared<SocketConnection>(
                     fd, work_rebroadcast_seconds_.load(std::memory_order_relaxed),
@@ -730,6 +732,7 @@ void Server::worker_loop(ServerWorker& worker, const std::stop_token& stop) {
                     connection->sv2_session = pool_.add_sv2_client(connection->socket);
                     connection->session = connection->sv2_session;
                 }
+                admission.unlock();
                 registered_session = connection->session;
                 const auto created = std::chrono::steady_clock::now();
                 connection->last_activity = created;
@@ -745,7 +748,6 @@ void Server::worker_loop(ServerWorker& worker, const std::stop_token& stop) {
                     finish_noise_transport(connection.get());
                     socket->detach_reactor();
                     pool_.remove_client(connection->session);
-                    worker.pending.fetch_sub(1, std::memory_order_relaxed);
                     continue; // dropping the connection closes the fd
                 }
                 worker.connections.emplace(fd, std::move(connection));
@@ -766,7 +768,6 @@ void Server::worker_loop(ServerWorker& worker, const std::stop_token& stop) {
                 log::message_limited(log::Level::Warning, adoption_log,
                                      "Could not adopt a mining client: {}", error.what());
             }
-            worker.pending.fetch_sub(1, std::memory_order_relaxed);
         }
     };
 
@@ -936,6 +937,14 @@ void Server::release_noise_handshake() {
     incomplete_noise_handshakes_.fetch_sub(1, std::memory_order_relaxed);
 }
 
+size_t Server::count_occupied_slots() {
+    const std::scoped_lock admission(admission_mutex_);
+    size_t pending_total = proxy_pending_.load(std::memory_order_relaxed);
+    for (const auto& worker : workers_)
+        pending_total += worker->pending.load(std::memory_order_relaxed);
+    return pool_.client_count() + pending_total;
+}
+
 bool Server::enqueue_proxy_read(int fd, std::string peer, size_t worker_index) {
     {
         const std::scoped_lock lock(proxy_mutex_);
@@ -1074,13 +1083,7 @@ void Server::serve(const std::stop_token& stop) {
                 // Capture the peer now -- a client that closes immediately would otherwise read
                 // back "unknown" via a later getpeername().
                 std::string peer = describe_peer(addr);
-                // Count fds accepted-but-not-adopted (worker.incoming) and fds queued/being read
-                // for a PROXY header (proxy_pending_) against the cap, else a burst between accept
-                // and adoption overshoots max_clients.
-                size_t pending_total = proxy_pending_.load(std::memory_order_relaxed);
-                for (const auto& worker : workers_)
-                    pending_total += worker->pending.load(std::memory_order_relaxed);
-                const size_t occupied_slots = pool_.client_count() + pending_total;
+                const size_t occupied_slots = count_occupied_slots();
                 const int max_clients = max_clients_.load(std::memory_order_relaxed);
                 if (occupied_slots >= static_cast<size_t>(max_clients)) {
                     log::message_limited(log::Level::Warning, admission_log,

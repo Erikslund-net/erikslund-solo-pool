@@ -390,6 +390,7 @@ void run_isolated_case(const std::string& name) {
     REQUIRE(status != -1);
     REQUIRE(WIFEXITED(status));
     CHECK(WEXITSTATUS(status) == 0);
+    CHECK(output.find("Status: SUCCESS!") != std::string::npos);
 }
 } // namespace
 

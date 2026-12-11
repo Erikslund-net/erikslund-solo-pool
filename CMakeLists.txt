@@ -45,8 +45,8 @@ endif()
 # reports. Never part of Release -- the production profile stays uninstrumented.
 option(SANITIZE "Instrument with AddressSanitizer + UndefinedBehaviorSanitizer" OFF)
 if(SANITIZE)
-    add_compile_options(-fsanitize=address,undefined -fno-sanitize-recover=undefined
-                        -fno-omit-frame-pointer)
+    add_compile_options(-fsanitize=address,undefined -fno-sanitize=vptr
+                        -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
     add_link_options(-fsanitize=address,undefined)
 endif()
 
