@@ -105,9 +105,6 @@ struct CapnpMiningClient::Impl {
     kj::Maybe<messages::Mining::Client> mining;
     mp::Thread::Client server_thread{nullptr};
 
-    std::mutex retry_mutex;
-    std::condition_variable_any retry_cv;
-
     kj::Own<const kj::Executor> executor_snapshot() {
         const std::scoped_lock lock(executor_mutex);
         if (!executor)
@@ -146,6 +143,8 @@ CapnpMiningClient::CapnpMiningClient(const std::string& socket_path)
     : impl_(std::make_unique<Impl>()) {
     impl_->loop_thread = std::jthread([this, socket_path](const std::stop_token& stop) {
         bool failure_reported = false;
+        std::mutex retry_mutex;
+        std::condition_variable_any retry_cv;
         while (!stop.stop_requested()) {
             std::string failure;
             try {
@@ -215,9 +214,8 @@ CapnpMiningClient::CapnpMiningClient(const std::string& socket_path)
                 failure_reported = true;
             }
 
-            std::unique_lock<std::mutex> lock(impl_->retry_mutex);
-            impl_->retry_cv.wait_for(lock, stop, kIpcReconnectDelay,
-                                     [&stop] { return stop.stop_requested(); });
+            std::unique_lock lock(retry_mutex);
+            retry_cv.wait_for(lock, stop, kIpcReconnectDelay, [] { return false; });
         }
         impl_->clear_session();
     });
@@ -392,7 +390,6 @@ void CapnpMiningClient::interrupt() noexcept {
     } catch (...) {
         log::debug("IPC shutdown raced with session teardown");
     }
-    impl_->retry_cv.notify_all();
 }
 
 } // namespace erikslund::bitcoin
