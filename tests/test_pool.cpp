@@ -107,16 +107,41 @@ protected:
     }
 };
 
+const std::string kTipHash(64, '9');
+
+// Answers the tip and header lookups a "duplicate" reply triggers; any other block is at height 1.
+std::optional<std::string> chain_reply(const std::string& payload, int64_t tip_height,
+                                       int64_t confirmations) {
+    if (payload.contains("\"getbestblockhash\""))
+        return std::format(R"({{"result":"{}","error":null,"id":1}})", kTipHash);
+    if (!payload.contains("\"getblockheader\""))
+        return std::nullopt;
+    const bool tip = payload.contains(kTipHash);
+    return std::format(R"({{"result":{{"height":{},"confirmations":{},"bits":"207fffff",)"
+                       R"("mediantime":1}},"error":null,"id":1}})",
+                       tip ? tip_height : 1, tip ? 1 : confirmations);
+}
+
 class DuplicateRpc final : public bitcoin::RpcClient {
 public:
     DuplicateRpc() : RpcClient("http://127.0.0.1:1", "user", "pass") {}
     std::atomic<int> calls{0};
+    std::atomic<int64_t> tip_height{1};
+    std::atomic<int64_t> confirmations{1};
+    std::atomic<bool> chain_lookup_fails{false};
 
 protected:
-    std::string post_one(const Resolved&, const std::string&, long, long* http_status) override {
-        calls.fetch_add(1, std::memory_order_relaxed);
+    std::string post_one(const Resolved&, const std::string& payload, long,
+                         long* http_status) override {
         if (http_status)
             *http_status = 200;
+        if (auto reply = chain_reply(payload, tip_height.load(std::memory_order_relaxed),
+                                     confirmations.load(std::memory_order_relaxed))) {
+            if (chain_lookup_fails.load(std::memory_order_relaxed))
+                throw RpcConnectionError("transport error: connection reset");
+            return *std::move(reply);
+        }
+        calls.fetch_add(1, std::memory_order_relaxed);
         return R"({"result":"duplicate","error":null,"id":1})";
     }
 };
@@ -127,11 +152,14 @@ public:
     int calls = 0;
 
 protected:
-    std::string post_one(const Resolved&, const std::string&, long, long* http_status) override {
-        if (++calls == 1)
-            throw RpcConnectionError("transport error: connection reset");
+    std::string post_one(const Resolved&, const std::string& payload, long,
+                         long* http_status) override {
         if (http_status)
             *http_status = 200;
+        if (auto reply = chain_reply(payload, 1, 1))
+            return *std::move(reply);
+        if (++calls == 1)
+            throw RpcConnectionError("transport error: connection reset");
         return R"({"result":"duplicate","error":null,"id":1})";
     }
 };
@@ -548,7 +576,9 @@ public:
     bitcoin::ChainInfo detect_chain() override { return {.chain = "regtest", .blocks = 0}; }
     std::string get_tip() override { return {}; }
     bitcoin::BlockTemplate fetch_template() override { return refresh_template(); }
-    bitcoin::HeaderFacts fetch_header(const std::string&) override { return {}; }
+    bitcoin::HeaderFacts fetch_header(const std::string&) override {
+        return {.confirmations = 1};
+    }
 
     std::optional<std::string> submit_block_hex(const std::string& hex) override {
         {
@@ -2207,6 +2237,46 @@ TEST_CASE("a lost reply followed by duplicate credits the block on the retry") {
     CHECK_FALSE(PoolTestPeek::submit(pool, hash, kAddr)); // retry sees "duplicate" -> terminal
     CHECK(rpc.calls == 2);
     CHECK(pool.blocks_found() == 1);                      // credited exactly once
+    CHECK(pool.snapshot().blocks_by_address.at(kAddr) == 1);
+}
+
+TEST_CASE("a duplicate block outside the active chain is retried until the tip passes it") {
+    Config config;
+    DuplicateRpc rpc;
+    rpc.confirmations.store(-1, std::memory_order_relaxed);
+    bitcoin::RpcWorkSource rpc_source(rpc);
+    Pool pool(config, rpc_source, test::kWorkGeneration);
+    const std::string hash(64, 'f');
+
+    CHECK(PoolTestPeek::submit(pool, hash, kAddr));
+    CHECK(pool.blocks_found() == 0);
+
+    rpc.tip_height.store(2, std::memory_order_relaxed);
+    int64_t expected_blocks = 0;
+    SUBCASE("the competing block wins") {}
+    SUBCASE("the next block builds on this one") {
+        rpc.confirmations.store(1, std::memory_order_relaxed);
+        expected_blocks = 1;
+    }
+    CHECK_FALSE(PoolTestPeek::submit(pool, hash, kAddr));
+    CHECK(pool.blocks_found() == expected_blocks);
+    CHECK(pool.snapshot().blocks_by_address.size() == static_cast<size_t>(expected_blocks));
+}
+
+TEST_CASE("a duplicate block is retried when its chain lookup fails") {
+    Config config;
+    DuplicateRpc rpc;
+    rpc.chain_lookup_fails.store(true, std::memory_order_relaxed);
+    bitcoin::RpcWorkSource rpc_source(rpc);
+    Pool pool(config, rpc_source, test::kWorkGeneration);
+    const std::string hash(64, 'a');
+
+    CHECK(PoolTestPeek::submit(pool, hash, kAddr));
+    CHECK(pool.blocks_found() == 0);
+
+    rpc.chain_lookup_fails.store(false, std::memory_order_relaxed);
+    CHECK_FALSE(PoolTestPeek::submit(pool, hash, kAddr));
+    CHECK(pool.blocks_found() == 1);
     CHECK(pool.snapshot().blocks_by_address.at(kAddr) == 1);
 }
 

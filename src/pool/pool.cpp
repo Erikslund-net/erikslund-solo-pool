@@ -1383,11 +1383,24 @@ bool Pool::submit_block(const PendingBlock& block) {
                         block.hash, block.address, block.worker);
             return false;
         case SubmitOutcome::AlreadyKnown:
-            // Already in a chain -- a win, not a rejection. This can be the FIRST reply we ever see
-            // for a block we won: if the node accepted an earlier submit but its response was lost
-            // (flaky link), the pool retries and bitcoind answers "duplicate", so no ACCEPTED reply
-            // ever arrives. Credit it unless something already did -- credit_block dedups by hash,
-            // which also keeps the fastblock+GBT double-submit from counting twice.
+            // A lost accepting reply and a side-chain block both come back as "duplicate"; only a
+            // block in the active chain is a win, and a side-chain block can still win until the
+            // tip passes its height. Read the tip first so a reorg onto this block is not missed.
+            // credit_block dedups by hash.
+            try {
+                const int64_t tip_height = source_.fetch_header(source_.get_tip()).height;
+                if (source_.fetch_header(block.hash).confirmations < 1) {
+                    if (tip_height <= block.height)
+                        return true;
+                    log::warning("Block {} height={} is stale: bitcoind has it outside the active "
+                                 "chain", block.hash, block.height);
+                    return false;
+                }
+            } catch (const std::exception& error) {
+                log::warning("Could not check whether block {} is in the active chain ({})",
+                             block.hash, error.what());
+                return true;
+            }
             if (credit_block(block))
                 log::info("BLOCK ACCEPTED (as duplicate; the accepting reply was lost) height={} "
                           "hash={} address={} worker={}",
