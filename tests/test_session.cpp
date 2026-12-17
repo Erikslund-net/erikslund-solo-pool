@@ -68,7 +68,7 @@ const Bytes kPayoutScript = util::from_hex("0014751e76e8199196d454941c45d1b3a323
 const Bytes kOtherPayoutScript = util::from_hex("00140000000000000000000000000000000000000001");
 
 std::shared_ptr<Job> make_fake_job(uint32_t curtime, uint32_t version = 0x20000000,
-                                 std::string_view bits = "01010000") {
+                                 std::string_view bits = "01010000", std::string job_id = "job1") {
     gbt_json t = gbt_json::object_t{};
     t["height"] = 200;
     t["version"] = version;
@@ -79,7 +79,7 @@ std::shared_ptr<Job> make_fake_job(uint32_t curtime, uint32_t version = 0x200000
     t["transactions"] = gbt_json::array_t{};
     const auto tmpl = from_template(t);
     const Bytes tag{'/', 'e', 'p', '/'};
-    return std::make_shared<Job>("job1", tmpl, tag, 4, 4, 1);
+    return std::make_shared<Job>(std::move(job_id), tmpl, tag, 4, 4, 1);
 }
 
 class FakeConnection : public Connection {
@@ -110,6 +110,7 @@ public:
 class FakePool : public PoolContext {
 public:
     std::shared_ptr<Job> job;
+    std::shared_ptr<Job> previous_job;
     int accepted = 0;
     int rejected = 0;
     std::optional<RejectClass> last_reject_class; // reason routing of the most recent reject
@@ -146,6 +147,8 @@ public:
     }
     std::shared_ptr<const Job> current_job() const override { return job; }
     std::shared_ptr<const Job> recent_job(const std::string& job_id) const override {
+        if (previous_job && previous_job->job_id() == job_id)
+            return previous_job;
         return (job && job->job_id() == job_id) ? job : nullptr;
     }
     std::vector<std::pair<std::string, std::string>> attached; // (address, worker) authorize log
@@ -1695,148 +1698,115 @@ TEST_CASE("a short malformed extranonce2 does not shadow a valid full-width shar
     CHECK_FALSE(is_duplicate);
 }
 
-TEST_CASE("a difficulty change takes effect only from the next job (grace window)") {
-    Fixture f;
-    f.subscribe();
-    f.authorize("validaddr.w");
-    const Bytes enonce1 = util::from_hex("e06ae06a");
-    const double start_diff = f.session.difficulty(); // clamped start difficulty
-    const double high = start_diff * 2.0;
+TEST_CASE("SV1 validates and credits shares at the difficulty issued with each job") {
+    for (const bool raising : {true, false}) {
+        CAPTURE(raising);
+        Fixture fixture;
+        fixture.subscribe();
+        fixture.authorize("validaddr.w");
+        const auto first = fixture.pool.job;
+        const double original = fixture.session.difficulty();
+        const double next = raising ? original * 2.0 : original / 2.0;
+        const double easier = std::min(original, next);
+        const double harder = std::max(original, next);
+        const Bytes extranonce1 = util::from_hex(fixture.session.extranonce1_hex());
+        const Bytes coinbase2 = first->build_coinbase2(kPayoutScript);
 
-    std::string baseline_nonce;
-    std::string in_flight_nonce;
-    std::string harder_nonce;
-    const Bytes coinbase2 = f.pool.job->build_coinbase2(kPayoutScript);
-    for (uint32_t n = 0;
-         n < 4096 && (baseline_nonce.empty() || in_flight_nonce.empty() || harder_nonce.empty());
-         ++n) {
-        const std::string nonce_hex = std::format("{:08x}", n);
-        ShareInput in;
-        in.coinbase2 = coinbase2;
-        in.extranonce1 = enonce1;
-        in.extranonce2_hex = "01020304";
-        in.ntime_hex = f.pool.job->ntime_hex();
-        in.nonce_hex = nonce_hex;
-        in.share_target = util::target_from_difficulty(start_diff);
-        in.now_unix = static_cast<int64_t>(std::time(nullptr));
-        const auto result = f.pool.job->validate_share(in);
-        if (!result)
-            continue;
-        if (baseline_nonce.empty())
-            baseline_nonce = nonce_hex;
-        else if (in_flight_nonce.empty() && result->difficulty < high)
-            in_flight_nonce = nonce_hex;
-        else if (harder_nonce.empty() && result->difficulty >= high)
-            harder_nonce = nonce_hex;
+        // Choose distinct headers meeting both targets or only the easier one.
+        std::vector<std::string> both;
+        std::vector<std::string> easy_only;
+        for (uint32_t nonce = 0; nonce < 512 && (both.size() < 3 || easy_only.size() < 3); ++nonce) {
+            const std::string nonce_hex = std::format("{:08x}", nonce);
+            const auto result = first->validate_share(
+                {coinbase2, extranonce1, "01020304", first->ntime_hex(), nonce_hex,
+                 util::target_from_difficulty(easier), std::nullopt, 0,
+                 static_cast<int64_t>(std::time(nullptr))});
+            if (result)
+                (result->difficulty >= harder ? both : easy_only).push_back(nonce_hex);
+        }
+        REQUIRE(both.size() >= 3);
+        REQUIRE(easy_only.size() >= 3);
+
+        double expected_total = 0.0;
+        const auto submit = [&](const Job& job, const std::string& nonce, double assigned,
+                                bool accepted) {
+            fixture.conn.sent.clear();
+            fixture.session.handle_line(std::format(
+                R"({{"id":10,"method":"mining.submit","params":["w","{}","01020304","{}","{}"]}})",
+                job.job_id(), job.ntime_hex(), nonce));
+            const auto reply = fixture.conn.by_id(10);
+            REQUIRE(reply.has_value());
+            if (accepted) {
+                REQUIRE((*reply)["result"].get<bool>());
+                CHECK(fixture.pool.last_share_difficulty == assigned);
+                expected_total += assigned;
+            } else {
+                REQUIRE_FALSE((*reply)["error"].is_null());
+                CHECK((*reply)["error"][0].get<double>() == 23);
+            }
+            CHECK(fixture.session.stats().total_share_difficulty == expected_total);
+        };
+
+        fixture.session.handle_line(std::format(
+            R"({{"id":11,"method":"mining.suggest_difficulty","params":[{}]}})", next));
+        REQUIRE(fixture.session.difficulty() == next);
+        submit(*first, both[0], original, true);
+        CHECK(fixture.pool.last_share_best >= harder);
+        CHECK(fixture.session.best_difficulty() == fixture.pool.last_share_best);
+        submit(*first, easy_only[0], original, raising);
+
+        // A different wire ID with the same template lets the same target bands exercise both jobs.
+        fixture.pool.previous_job = first;
+        fixture.pool.job = make_fake_job(fixture.curtime, first->version(), first->nbits_hex(), "job2");
+        fixture.session.send_notify(*fixture.pool.job, /*clean=*/true);
+        submit(*fixture.pool.job, both[1], next, true);
+        submit(*fixture.pool.job, easy_only[1], next, !raising);
+        submit(*first, both[2], original, true);
+        submit(*first, easy_only[2], original, raising);
     }
-    REQUIRE_FALSE(baseline_nonce.empty());
-    REQUIRE_FALSE(in_flight_nonce.empty());
-    REQUIRE_FALSE(harder_nonce.empty());
-
-    const auto submit = [&](int id, const std::string& nonce) {
-        f.conn.sent.clear();
-        f.session.handle_line(std::format(
-            R"({{"id":{},"method":"mining.submit","params":["w","job1","01020304","{}","{}"]}})", id,
-            f.pool.job->ntime_hex(), nonce));
-    };
-
-    // Baseline: no pending change -> credited at the current difficulty.
-    submit(10, baseline_nonce);
-    CHECK((*f.conn.by_id(10))["result"].get<bool>() == true);
-    CHECK(f.pool.last_share_difficulty == start_diff);
-
-    // An in-flight share retains its old difficulty until the next job.
-    f.session.handle_line(
-        std::format(R"({{"id":11,"method":"mining.suggest_difficulty","params":[{}]}})", high));
-    CHECK(f.session.difficulty() == high); // advertised value changed immediately
-    submit(12, in_flight_nonce);
-    CHECK((*f.conn.by_id(12))["result"].get<bool>() == true); // accepted, not "above target"
-    CHECK(f.pool.last_share_difficulty == start_diff); // credited the OLD difficulty
-
-    // The next job ends the grace window; subsequent shares credit the NEW difficulty.
-    f.session.send_notify(*f.pool.job, /*clean=*/true);
-    submit(13, harder_nonce);
-    CHECK((*f.conn.by_id(13))["result"].get<bool>() == true);
-    CHECK(f.pool.last_share_difficulty == high); // credited the NEW difficulty
 }
 
-TEST_CASE("difficulty-grace crediting: LOWER direction and the meets-the-harder-target branch") {
-    // Exercise both credit branches while a downward change is pending.
-    struct LowFloorPool : FakePool {
-        using FakePool::FakePool;
-        std::shared_ptr<const RuntimeConfig> runtime_config() const override {
-            Config config;
-            config.initial_difficulty = 1e-9;
-            config.minimum_difficulty = 1e-12;
-            config.variable_difficulty = vardiff;
-            return std::make_shared<const RuntimeConfig>(config.runtime_config());
-        }
-    };
-    const uint32_t curtime = static_cast<uint32_t>(std::time(nullptr));
-    LowFloorPool pool{curtime};
-    FakeConnection conn;
-    Session session{pool, conn, util::from_hex("e06ae06a")};
-    session.handle_line(R"({"id":1,"method":"mining.subscribe","params":["miner/1.0"]})");
-    session.handle_line(R"({"id":3,"method":"mining.authorize","params":["validaddr.w","x"]})");
+TEST_CASE("SV1 rejects work that is recent in the pool but was never issued to this session") {
+    Fixture fixture;
+    fixture.pool.previous_job = fixture.pool.job;
+    fixture.pool.job = make_fake_job(fixture.curtime, 0x20000000, "01010000", "job2");
+    fixture.subscribe();
+    fixture.authorize("validaddr.w");
+    fixture.submit(9, "00000000"); // job1
+    CHECK(fixture.pool.last_reject_class == RejectClass::Stale);
+    CHECK(fixture.pool.accepted == 0);
+}
 
-    // Both difficulties stay above the 256-bit target overflow floor (~2.3e-10).
-    const double hi = session.difficulty(); // == clamped start (1e-9); becomes previous_ on the lower
-    const double lo = 5e-10;                // the new (lower) difficulty
-    REQUIRE(hi > lo);
-
-    // Measure each nonce's actual share difficulty (loosest target => always reports one) and pick
-    // one at/above hi (meets the harder old target) and one in [lo, hi) (only meets the easier new
-    // one) -- both >= lo, so both are accepted under the new (min) target.
-    const Bytes enonce1 = util::from_hex("e06ae06a");
-    const Bytes coinbase2 = pool.job->build_coinbase2(kPayoutScript);
-    const auto difficulty_of = [&](uint32_t nonce, std::string& nonce_hex) {
-        nonce_hex = std::format("{:08x}", nonce);
-        ShareInput in;
-        in.coinbase2 = coinbase2;
-        in.extranonce1 = enonce1;
-        in.extranonce2_hex = "01020304";
-        in.ntime_hex = pool.job->ntime_hex();
-        in.nonce_hex = nonce_hex;
-        in.share_target = util::uint256::from_display_hex(std::string(64, 'f')); // loosest: always valid
-        in.now_unix = static_cast<int64_t>(std::time(nullptr));
-        const auto result = pool.job->validate_share(in);
-        return result ? result->difficulty : result.error().difficulty;
+TEST_CASE("reissuing the same job preserves the full SV1 late-share window") {
+    Fixture fixture;
+    fixture.subscribe();
+    fixture.authorize("validaddr.w");
+    fixture.pool.previous_job = fixture.pool.job;
+    const auto& first = *fixture.pool.previous_job;
+    const double original = fixture.session.difficulty();
+    const auto nonce = find_accepted_nonce(
+        first, util::from_hex(fixture.session.extranonce1_hex()), original);
+    REQUIRE_FALSE(nonce.empty());
+    fixture.session.handle_line(
+        R"({"id":4,"method":"mining.suggest_difficulty","params":[1]})");
+    const auto issue = [&](size_t index) {
+        fixture.pool.job = make_fake_job(fixture.curtime, first.version(), first.nbits_hex(),
+                                         std::format("job{}", index));
+        fixture.session.send_notify(*fixture.pool.job, false);
     };
-    std::string lucky;
-    std::string easy;
-    for (uint32_t n = 0; n < 16384 && (lucky.empty() || easy.empty()); ++n) {
-        std::string nonce_hex;
-        const double d = difficulty_of(n, nonce_hex);
-        if (lucky.empty() && d >= hi)
-            lucky = nonce_hex;
-        else if (easy.empty() && d >= lo && d < hi)
-            easy = nonce_hex;
+    for (size_t index = 2; index <= kMaxRecentJobs; ++index) {
+        issue(index);
+        fixture.session.send_notify(*fixture.pool.job, true);
     }
-    REQUIRE_FALSE(lucky.empty());
-    REQUIRE_FALSE(easy.empty());
 
-    // Lower the difficulty (hi -> lo) with NO new job: now pending, previous_=hi > difficulty_=lo.
-    session.handle_line(
-        std::format(R"({{"id":20,"method":"mining.suggest_difficulty","params":[{}]}})", lo));
-    REQUIRE(session.difficulty() == lo); // advertised immediately
+    fixture.submit(9, nonce);
+    REQUIRE(fixture.pool.accepted == 1);
+    CHECK(fixture.pool.last_share_difficulty == original);
 
-    const auto submit = [&](int id, const std::string& nonce) {
-        conn.sent.clear();
-        session.handle_line(std::format(
-            R"({{"id":{},"method":"mining.submit","params":["w","job1","01020304","{}","{}"]}})", id,
-            pool.job->ntime_hex(), nonce));
-    };
-
-    // A share meeting the harder OLD target credits at hi (= previous), not the new lo -- this is
-    // the `result.difficulty >= hi ? hi : lo` true branch the base test never reaches.
-    submit(21, lucky);
-    CHECK((*conn.by_id(21))["result"].get<bool>() == true);
-    CHECK(pool.last_share_difficulty == hi);
-
-    // A share that only meets the easier NEW target credits at lo.
-    submit(22, easy);
-    CHECK((*conn.by_id(22))["result"].get<bool>() == true);
-    CHECK(pool.last_share_difficulty == lo);
+    // Keep job1 visible in the fake pool to exercise the session's own bound.
+    issue(kMaxRecentJobs + 1);
+    fixture.submit(10, nonce);
+    CHECK(fixture.pool.last_reject_class == RejectClass::Stale);
 }
 
 TEST_CASE("a valid share clears the accumulated protocol-error budget") {

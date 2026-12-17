@@ -18,6 +18,10 @@
 
 namespace erikslund::stratum {
 
+// Keep the pool's templates and each SV1 session's assigned difficulties for the same
+// late-share window. At 30 s per job this covers 12 minutes and up to ~96 MB of tx data.
+inline constexpr size_t kMaxRecentJobs = 24;
+
 // Why a share was rejected; reject_reason() maps it to a stable human string for logs.
 enum class ShareReject : uint8_t {
     None,

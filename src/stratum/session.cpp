@@ -169,7 +169,7 @@ void Session::maybe_retarget() {
     shares_since_retarget_ = 0;
     last_retarget_ = now;
     if (new_difficulty != difficulty_) {
-        begin_difficulty_change(new_difficulty);
+        difficulty_ = new_difficulty;
         do_send_set_difficulty();
         if (log::level() <= log::Level::Debug)
             log::debug("Vardiff {} -> {} ({:.1f} shares/min)", connection_.peer(),
@@ -267,8 +267,7 @@ bool Session::remember(std::string key) {
 }
 
 void Session::handle_line(std::string_view line) {
-    // Parse outside the lock: parse_request touches no session state, so only dispatch needs the
-    // mutex. Per-share hashing in handle_submit stays under the lock (reads difficulty/dedup set).
+    // Parsing and share hashing run outside the session lock.
     const auto request = parse_request(line);
     if (!request)
         return;
@@ -373,8 +372,15 @@ std::optional<std::string> Session::build_notify_line(const Job& job, bool clean
                                         job.coinbase1_hex(), coinbase2->coinbase2_hex,
                                         job.merkle_branch_hex(), job.version_hex(),
                                         job.nbits_hex(), job.ntime_hex(), clean);
-    // The new difficulty (if any) is now in effect from this job on; stop honoring the old one.
-    pending_difficulty_change_ = false;
+    // A set_difficulty takes effect with this notify. Reauthorization can reissue the
+    // current job ID, so replace its assignment without evicting older work.
+    if (!issued_jobs_.empty() && issued_jobs_.front().job_id == job.job_id()) {
+        issued_jobs_.front().difficulty = difficulty_;
+    } else {
+        issued_jobs_.emplace_front(job.job_id(), difficulty_);
+        if (issued_jobs_.size() > kMaxRecentJobs)
+            issued_jobs_.pop_back();
+    }
     if (std::exchange(fixed_raise_pending_, false)) {
         fixed_shares_in_window_ = 0;
         fixed_share_window_started_ = stats::steady_seconds();
@@ -396,13 +402,6 @@ void Session::send_difficulty_then_work() {
     } else {
         connection_.send_line(difficulty);
     }
-}
-
-void Session::begin_difficulty_change(double new_difficulty) {
-    if (!pending_difficulty_change_)
-        previous_difficulty_ = difficulty_;
-    difficulty_ = new_difficulty;
-    pending_difficulty_change_ = true;
 }
 
 double Session::difficulty_cap(const RuntimeConfig& config) const {
@@ -434,7 +433,7 @@ bool Session::apply_difficulty_limits(const RuntimeConfig& config) {
     const double clamped = std::clamp(requested, std::min(config.minimum_difficulty, cap), cap);
     if (clamped == difficulty_)
         return false;
-    begin_difficulty_change(clamped);
+    difficulty_ = clamped;
     return true;
 }
 
@@ -467,7 +466,7 @@ void Session::maybe_raise_fixed_difficulty(double now) {
 
     const double old_difficulty = difficulty_;
     fixed_difficulty_floor_ = std::max(fixed_difficulty_floor_, new_difficulty);
-    begin_difficulty_change(new_difficulty);
+    difficulty_ = new_difficulty;
     do_send_set_difficulty();
     if (difficulty_ <= old_difficulty)
         return;
@@ -612,7 +611,7 @@ void Session::handle_suggest_difficulty(const Request& request) {
                                                          std::min(config->minimum_difficulty, cap),
                                                          cap);
         if (clamped && *clamped != difficulty_) {
-            begin_difficulty_change(*clamped);
+            difficulty_ = *clamped;
             shares_since_retarget_ = 0; // restart the vardiff window at the new baseline
             last_retarget_ = stats::steady_seconds();
             if (subscribed_)
@@ -631,8 +630,7 @@ void Session::handle_submit(const json& id, const std::vector<std::string>& para
     stats::WorkerAccountingHandle worker_accounting;
     std::string address, worker;
     std::optional<std::string> version_bits;
-    double snap_difficulty = 0.0, snap_previous = 0.0;
-    bool snap_pending = false;
+    double issued_difficulty = 0.0;
     uint32_t snap_version_mask = 0;
     {
         const std::scoped_lock lock(mutex_);
@@ -657,7 +655,8 @@ void Session::handle_submit(const json& id, const std::vector<std::string>& para
             version_bits = params[5];
 
         job = pool_.recent_job(job_id);
-        if (!job) [[unlikely]] {
+        const auto issued = std::ranges::find(issued_jobs_, job_id, &IssuedJob::job_id);
+        if (!job || issued == issued_jobs_.end()) [[unlikely]] {
             ++shares_rejected_;
             pool_.note_rejected_share(worker_accounting_, or_empty(address_), or_empty(worker_),
                                       RejectClass::Stale);
@@ -686,9 +685,7 @@ void Session::handle_submit(const json& id, const std::vector<std::string>& para
         worker_accounting = worker_accounting_;
         address = or_empty(address_);
         worker = or_empty(worker_);
-        snap_difficulty = difficulty_;
-        snap_previous = previous_difficulty_;
-        snap_pending = pending_difficulty_change_;
+        issued_difficulty = issued->difficulty;
         snap_version_mask = version_mask_;
     }
 
@@ -698,9 +695,7 @@ void Session::handle_submit(const json& id, const std::vector<std::string>& para
     input.extranonce2_hex = params[2];
     input.ntime_hex = params[3];
     input.nonce_hex = params[4];
-    const double accept_difficulty =
-        snap_pending ? std::min(snap_difficulty, snap_previous) : snap_difficulty;
-    input.share_target = util::target_from_difficulty(accept_difficulty);
+    input.share_target = util::target_from_difficulty(issued_difficulty);
     input.version_bits_hex = std::move(version_bits);
     input.version_mask = snap_version_mask;
     input.now_unix = static_cast<int64_t>(std::time(nullptr));
@@ -715,13 +710,11 @@ void Session::handle_submit(const json& id, const std::vector<std::string>& para
                 const auto current_job = pool_.current_job();
                 log::debug(
                     "Rejected low-difficulty share from {} peer={} job={} current_job={} "
-                    "hash_diff={} required={} session={} previous={} pending={}",
+                    "hash_diff={} required={}",
                     address, connection_.peer(), job->job_id(),
                     current_job ? current_job->job_id() : "none",
                     util::format_difficulty(result.error().difficulty),
-                    util::format_difficulty(accept_difficulty),
-                    util::format_difficulty(snap_difficulty),
-                    util::format_difficulty(snap_previous), snap_pending);
+                    util::format_difficulty(issued_difficulty));
             } else {
                 log::debug("Rejected share from {} peer={} job={} ({})", address,
                            connection_.peer(), job->job_id(), reject_reason(result.error().reason));
@@ -737,16 +730,11 @@ void Session::handle_submit(const json& id, const std::vector<std::string>& para
     if (result->is_block)
         pool_.on_block_found(address, worker, *job, *result);
 
-    double credited = snap_difficulty;
-    if (snap_pending) {
-        const double hi = std::max(snap_difficulty, snap_previous);
-        const double lo = std::min(snap_difficulty, snap_previous);
-        credited = result->difficulty >= hi ? hi : lo;
-    }
-    pool_.note_accepted_share(worker_accounting, address, worker, credited, result->difficulty);
+    pool_.note_accepted_share(worker_accounting, address, worker, issued_difficulty,
+                              result->difficulty);
     {
         const std::scoped_lock lock(mutex_);
-        record_accepted_share_locked(credited, result->difficulty);
+        record_accepted_share_locked(issued_difficulty, result->difficulty);
         send_result(id, true);
         if (fixed_difficulty_)
             maybe_raise_fixed_difficulty(stats::steady_seconds());
@@ -754,7 +742,7 @@ void Session::handle_submit(const json& id, const std::vector<std::string>& para
     if (log::level() <= log::Level::Debug)
         log::debug("Accepted share from {} peer={} diff {}/{}", address, connection_.peer(),
                    util::format_difficulty(result->difficulty),
-                   util::format_difficulty(credited));
+                   util::format_difficulty(issued_difficulty));
 }
 
 void Session::record_accepted_share_locked(double credited, double share_difficulty) {

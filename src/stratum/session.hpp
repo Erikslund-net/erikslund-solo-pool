@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -130,7 +131,6 @@ private:
     std::optional<std::string> build_notify_line(const Job& job, bool clean);
     void send_difficulty_then_work();
 
-    void begin_difficulty_change(double new_difficulty);
     double difficulty_cap(const RuntimeConfig& config) const;
     bool apply_difficulty_limits(const RuntimeConfig& config);
     void maybe_raise_fixed_difficulty(double now);
@@ -177,7 +177,13 @@ private:
     std::optional<Bytes> payout_script_;
     stats::WorkerAccountingHandle worker_accounting_;
 
-    double difficulty_;
+    struct IssuedJob {
+        std::string job_id;
+        double difficulty;
+    };
+    // Newest first for the common submit path. Keep only the assignment, never the tx data.
+    std::deque<IssuedJob> issued_jobs_;
+    double difficulty_; // Advertised for the next mining.notify.
     bool fixed_difficulty_ = false;
     double fixed_difficulty_requested_ = 0.0;
     double fixed_difficulty_floor_ = 0.0;
@@ -185,8 +191,6 @@ private:
     double fixed_share_window_started_ = 0.0;
     uint64_t fixed_shares_in_window_ = 0;
     bool fixed_raise_pending_ = false;
-    double previous_difficulty_ = 0.0;
-    bool pending_difficulty_change_ = false;
     int64_t connected_at_ = 0;          // wall epoch: DISPLAYED
     double connected_at_steady_ = 0.0;  // monotonic: decay clock + connected_seconds
     int64_t last_share_timestamp_ = 0;  // wall epoch: DISPLAYED

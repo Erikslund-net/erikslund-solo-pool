@@ -168,8 +168,7 @@ TEST_CASE("phased handle_submit is race-free against notify, vardiff, and stats 
             std::this_thread::sleep_for(kRacePause);
         }
     });
-    // The vardiff thread: retarget (mutates difficulty_/previous_/pending_ under the lock that the
-    // submitter's phase A snapshots).
+    // Race difficulty announcements against job assignment and submit snapshots.
     std::thread vardiffer([&] {
         while (!stop.load(std::memory_order_relaxed)) {
             session.maybe_retarget();

@@ -44,10 +44,6 @@
 namespace erikslund {
 
 namespace {
-// Late-share window: how many superseded jobs still accept shares. Jobs rotate every ~30s, so the
-// depth must cover a mean block interval or a still-valid same-tip share false-rejects as stale.
-// 24 x 30s = 12 min. Each job retains its tx data (up to ~4MB mainnet), so ~96MB worst-case.
-constexpr size_t kMaxRecentJobs = 24;
 constexpr std::chrono::seconds kInconclusiveRetryDelay{5};
 constexpr size_t kBlockHeaderHexCharacters = 160;
 constexpr int64_t kRpcBlockNotFound = -5;
@@ -313,7 +309,7 @@ Pool::PublishOutcome Pool::broadcast_job(const std::shared_ptr<const stratum::Jo
         current_job_ = job;
         recent_jobs_[job->job_id()] = job;
         recent_order_.push_back(job->job_id());
-        while (recent_order_.size() > kMaxRecentJobs) {
+        while (recent_order_.size() > stratum::kMaxRecentJobs) {
             recent_jobs_.erase(recent_order_.front());
             recent_order_.pop_front();
         }
