@@ -127,7 +127,6 @@ Session::Session(PoolContext& pool, Connection& connection, Bytes extranonce1)
       connected_at_(static_cast<int64_t>(std::time(nullptr))), // wall: DISPLAYED
       connected_at_steady_(stats::steady_seconds()),           // monotonic
       last_retarget_(connected_at_steady_),                    // monotonic
-      // Seed the window clock at connect time so the first share folds a real interval.
       hashrate_(std::span<const int, stats::kHashrateWindows.size()>(stats::kHashrateWindows),
                 connected_at_steady_) {
     const auto config = pool.runtime_config();

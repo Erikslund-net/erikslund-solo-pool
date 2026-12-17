@@ -159,7 +159,6 @@ Pool::Pool(Config config, bitcoin::WorkSource& source, uint64_t work_generation)
       runtime_config_(std::make_shared<const RuntimeConfig>(config_.runtime_config())),
       started_(static_cast<int64_t>(std::time(nullptr))), // wall: DISPLAYED/STORED
       started_steady_(stats::steady_seconds()),           // monotonic
-      // Seed the window clock at start so the first share folds a real interval.
       hashrate_windows_(std::span<const int, stats::kHashrateWindows.size()>(stats::kHashrateWindows),
                         started_steady_),
       sps_windows_(std::span<const int, stats::kSpsWindows.size()>(stats::kSpsWindows),

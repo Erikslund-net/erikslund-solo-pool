@@ -10,18 +10,15 @@
 
 using namespace erikslund::stats;
 
-TEST_CASE("decay_time returns the value unchanged for non-positive elapsed time") {
-    CHECK(decay_time(5.0, 100.0, 0.0, 60.0) == doctest::Approx(5.0));
-    CHECK(decay_time(5.0, 100.0, -1.0, 60.0) == doctest::Approx(5.0));
+TEST_CASE("each share contributes its full weight regardless of the previous gap") {
+    for (const double gap : {0.0, 0.001, 5.0, 60.0, 600.0, 1e9}) {
+        CAPTURE(gap);
+        CHECK(decay_time(0.0, 120.0, gap, 60.0) == doctest::Approx(2.0));
+    }
 }
 
-TEST_CASE("decay_time folds an observed rate over one time constant") {
-    const double aged = decay_time(0.0, 120.0, 60.0, 60.0);
-    CHECK(aged == doctest::Approx(2.0 * (1.0 - 1.0 / std::numbers::e)));
-}
-
-TEST_CASE("decay_time preserves a steady observed rate") {
-    CHECK(decay_time(2.0, 120.0, 60.0, 60.0) == doctest::Approx(2.0));
+TEST_CASE("a fresh share adds to the decayed previous rate") {
+    CHECK(decay_time(2.0, 120.0, 60.0, 60.0) == doctest::Approx(2.0 / std::numbers::e + 2.0));
 }
 
 TEST_CASE("decay_time applies one time constant of exponential decay") {
@@ -49,17 +46,38 @@ TEST_CASE("DecayingWindows starts at zero for every window") {
         CHECK(rate == doctest::Approx(0.0));
 }
 
-TEST_CASE("DecayingWindows.add ignores a non-advancing clock") {
-    DecayingWindows<7> windows(std::span<const int, 7>(kHashrateWindows), 100.0);
-    windows.add(1000.0, 100.0); // now == last -> no-op
-    windows.add(1000.0, 50.0);  // now < last -> no-op
-    const auto snap = windows.snapshot(100.0);
-    for (double rate : snap)
-        CHECK(rate == doctest::Approx(0.0));
+TEST_CASE("simultaneous and out-of-order shares preserve work without rewinding time") {
+    DecayingWindows<7> windows(kHashrateWindows, 0.0);
+    windows.add(100.0, 120.0);
+    windows.add(200.0, 120.0);
+    windows.add(400.0, 60.0);
+    const auto rates = windows.snapshot(180.0);
+    for (std::size_t index = 0; index < rates.size(); ++index) {
+        const double interval = kHashrateWindows[index];
+        const double expected =
+            (300.0 * std::exp(-60.0 / interval) + 400.0 * std::exp(-120.0 / interval)) / interval;
+        CHECK(rates[index] == doctest::Approx(expected));
+    }
+}
+
+TEST_CASE("one-minute rates integrate to the actual work between periodic shares") {
+    constexpr double kWindowSeconds = kSpsWindows.front();
+    constexpr int kWarmupShares = 1'000;
+    for (const double spacing : {5.0, 60.0, 600.0}) {
+        CAPTURE(spacing);
+        DecayingWindows<4> windows(kSpsWindows, 0.0);
+        for (int share = 1; share <= kWarmupShares; ++share)
+            windows.add(1.0, share * spacing);
+
+        // The integral of an exponential over a gap is its rate drop times the time constant.
+        const double now = kWarmupShares * spacing;
+        const double after = windows.snapshot(now).front();
+        const double before_next = windows.snapshot(now + spacing).front();
+        CHECK((after - before_next) * kWindowSeconds == doctest::Approx(1.0));
+    }
 }
 
 TEST_CASE("a single add makes the short window read higher than the long window") {
-    // Fold the same addend over 60s; the 1m window reacts more than the 7d window.
     DecayingWindows<7> windows(std::span<const int, 7>(kHashrateWindows), 0.0);
     windows.add(1000.0, 60.0);
     const auto snap = windows.snapshot(60.0); // snapshot at the same instant: no extra ageing
@@ -95,6 +113,8 @@ TEST_CASE("seed ages recovered rates across downtime") {
     recovered_rates.fill(100.0);
     windows.seed(recovered_rates, 100.0, 60.0);
     CHECK(windows.snapshot(100.0)[0] == doctest::Approx(100.0 / std::numbers::e));
+    windows.add(120.0, 100.0);
+    CHECK(windows.snapshot(100.0)[0] == doctest::Approx(100.0 / std::numbers::e + 2.0));
 }
 
 TEST_CASE("the SPS window set has the documented sizes and labels") {

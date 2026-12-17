@@ -27,32 +27,26 @@ inline constexpr std::array<const char*, 4> kSpsLabels{"1m", "5m", "15m", "1h"};
 // Expected hashes behind one difficulty-1 share (2^32). diff/s * this = H/s.
 inline constexpr double kHashesPerDiff1Share = 4294967296.0;
 
-// Fold `addend` (over `elapsed`s) into a decaying per-`interval` average; addend == 0 ages
-// `value` toward zero.
+// Each share contributes a pulse whose integral over time equals its credited work.
+// For a late event, age only its contribution to the existing window timestamp.
 inline double decay_time(double value, double addend, double elapsed, double interval) {
-    if (elapsed <= 0.0)
-        return value;
-    const double decay = std::exp(-elapsed / interval);
-    const double observed_rate = addend / elapsed;
-    return value * decay + observed_rate * (1.0 - decay);
+    const double contribution = addend / interval;
+    if (elapsed < 0.0)
+        return value + contribution * std::exp(elapsed / interval);
+    return value * std::exp(-elapsed / interval) + contribution;
 }
 
 // Decaying rates, one per window. The owner guards add()/snapshot() with its lock.
 template <std::size_t N>
 class DecayingWindows {
 public:
-    // Seed the clock with the owner's start time so the first share folds a real interval.
     DecayingWindows(std::span<const int, N> windows, double start) : windows_(windows), last_(start) {
         rates_.fill(0.0);
     }
 
     void add(double addend, double now) {
         const double elapsed = now - last_;
-        // Callers timestamp outside this lock, so `now` can arrive out of order; advancing last_
-        // to an earlier value would corrupt every later interval.
-        if (elapsed <= 0.0)
-            return; // sub-tick gap or backward clock
-        last_ = now;
+        last_ = std::max(last_, now);
         for (std::size_t i = 0; i < N; ++i)
             rates_[i] = decay_time(rates_[i], addend, elapsed, windows_[i]);
     }
